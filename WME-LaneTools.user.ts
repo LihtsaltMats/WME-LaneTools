@@ -3126,7 +3126,9 @@ TODO:<br>
             const turnsThrough: Turn[] = !node ? [] : await sdk.DataModel.Turns.getTurnsThroughNode({ nodeId: node?.id });
             for (let idx = 0; idx < turnsThrough.length; ++idx) {
                 const t: Turn = turnsThrough[idx];
-                if (t.isUTurn || (t.fromSegmentId !== s.id && t.toSegmentId !== segs[i])) continue;
+                if (t.isUTurn || t.fromSegmentId !== s.id || t.toSegmentId !== segs[i]) {
+                    continue;
+                }
                 // const turnData = turnGraph.getTurnThroughNode(node, s, seg2).getTurnData();
                 if (t.isAllowed) {
                     // Check for turn instruction override

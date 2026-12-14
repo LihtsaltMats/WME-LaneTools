@@ -111,7 +111,6 @@ TODO:<br>
     const configArray = {};
     const RBSArray = { failed: false };
     const IsBeta = location.href.indexOf("beta.waze.com") !== -1;
-    const env = IsBeta ? "beta" : "production";
     const TAB_TRANSLATIONS = {
         // Default english values
         default: {
@@ -717,7 +716,7 @@ TODO:<br>
                 setupOptions().then(() => {
                     scanArea();
                     lanesTabSetup();
-                    displayLaneGraphics();
+                    observeLanesTabForIcons();
                 });
             });
             $(`<style type="text/css">${ltCss}</style>`).appendTo("head");
@@ -925,11 +924,14 @@ TODO:<br>
             eventName: "wme-selection-changed",
             eventHandler: () => {
                 const selected = sdk.Editing.getSelection();
-                if (selected === null)
+                if (selected === null) {
+                    disconnectLanesTabIconsObserver();
+                    removeLaneGraphics();
                     return;
+                }
                 scanArea();
                 lanesTabSetup();
-                displayLaneGraphics();
+                observeLanesTabForIcons();
             },
         });
         sdk.Events.on({
@@ -1070,18 +1072,23 @@ TODO:<br>
         $("#lt-ScriptEnabled").on("click", () => {
             if (LtSettings.ScriptEnabled) {
                 scanArea();
+                observeLanesTabForIcons();
             }
             else {
                 removeHighlights();
+                disconnectLanesTabIconsObserver();
                 removeLaneGraphics();
             }
         });
         highlights.on("click", () => {
             if (LtSettings.HighlightsEnable) {
                 scanArea();
+                observeLanesTabForIcons();
             }
             else {
                 removeHighlights();
+                disconnectLanesTabIconsObserver();
+                removeLaneGraphics();
             }
             scanArea();
         });
@@ -1114,9 +1121,10 @@ TODO:<br>
         });
         $("#lt-IconsEnable").on("click", () => {
             if (LtSettings.IconsEnable) {
-                displayLaneGraphics();
+                observeLanesTabForIcons();
             }
             else {
+                disconnectLanesTabIconsObserver();
                 removeLaneGraphics();
             }
         });
@@ -1137,7 +1145,6 @@ TODO:<br>
         });
         $("#lt-UIEnable").on("click", () => {
             $("#lt-UI-wrapper").toggle();
-            removeLaneGraphics();
         });
         highlights.on("click", () => {
             $("#lt-highlights-wrapper").toggle();
@@ -3475,15 +3482,12 @@ TODO:<br>
                 miniuturn: false,
                 svg: [],
             };
-            const uTurnDisplay = $(dir[i])
-                .find(".uturn")
-                .css("display");
-            const miniUturnDisplay = $(dir[i])
-                .find(".small-uturn")
-                .css("display");
-            temp.uturn = uTurnDisplay && uTurnDisplay !== "none";
-            temp.miniuturn = miniUturnDisplay && miniUturnDisplay !== "none";
-            temp.svg = $(dir[i])
+            const $dirItem = $(dir[i]);
+            const $uturn = $dirItem.find(".uturn");
+            const $miniUturn = $dirItem.find(".small-uturn");
+            temp.uturn = $uturn.length > 0 && $uturn.css("display") !== "none";
+            temp.miniuturn = $miniUturn.length > 0 && $miniUturn.css("display") !== "none";
+            temp.svg = $dirItem
                 .find("svg")
                 .map(function () {
                 return this;
@@ -3701,6 +3705,10 @@ TODO:<br>
         // }
         return label_distance;
     }
+    const UTURN_LARGE_SVG = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNiIgaGVpZ2h0PSIzOCIgdmlld0JveD0iLTUgLTkgMjYgMzgiPjxwYXRoIGZpbGw9IiMwMDAwMDAiIGZpbGwtcnVsZT0ibm9uemVybyIgZD0iTTEuNSwxNSBMMS41LDcgQzEuNSwzLjEzNDAwNjc1IDQuNjM0MDA2NzUsMCA4LjUsMCBDMTIuMzY1OTkzMiwwIDE1LjUsMy4xMzQwMDY3NSAxNS41LDcgTDE1LjUsMTguMDEwOTg2MyBDMTUuNSwxOC44Mzk0MTM1IDE0LjgyODQyNzEsMTkuNDk3NzQxNyAxNCwxOS40OTc3NDE3IEMxMy4xNzE1NzI5LDE5LjQ5Nzc0MTcgMTIuNSwxOC44MjYxNjg4IDEyLjUsMTcuOTk3NzQxNyBMMTIuNSw3IEMxMi41LDQuNzkwODYxIDEwLjcwOTEzOSwzIDguNSwzIEM2LjI5MDg2MSwzIDQuNSw0Ljc5MDg2MSA0LjUsNyBMNC41LDE1IEw1LjE1MDkyNDU0LDE1IEM1LjMwMzAyNzMyLDE1IDUuNDUyMzM2NjMsMTUuMDQzNDE4MSA1LjU4MzI0LDE1LjEyNTcxNDQgQzUuOTg2NzUwNTUsMTUuMzc5MzkzMiA2LjEyMDMwNjI1LDE1LjkzMjU4OCA1Ljg4MTU0NTAxLDE2LjM2MTMwOTUgTDMuNzgxNjAwMzYsMTkuNTU3MTY5OCBDMy43MDMyOTE4OSwxOS42OTc3ODExIDMuNTkwNTA3NDUsMTkuODEzMTUzMSAzLjQ1NTI5MTc1LDE5Ljg5MDk2NDggQzMuMDQzMDIxMzIsMjAuMTI4MjExNCAyLjUyNzc5MzUxLDE5Ljk2NTQ0NTMgMi4zMDQ0OTgyNCwxOS41Mjc0MTY1IEwwLjEwMjQ2MDU5MywxNi4zMzE1NTYzIEMwLjAzNTIxNjM2NDMsMTYuMTk5NjQ2MiA2LjQ0MTYzNzMyZS0xNywxNi4wNTE5OTkyIDUuNTIzMDU1MzNlLTE3LDE1LjkwMTk4MzQgQzIuNDcyNzU2MWUtMTcsMTUuNDAzODMxNyAwLjM4MDA4NDM5LDE1IDAuODQ4OTQyMjQ1LDE1IEwxLjUsMTUgWiIvPjwvc3ZnPg==";
+    const UTURN_SMALL_SVG = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMHB4IiBoZWlnaHQ9IjEwcHgiIHZpZXdCb3g9IjAgMCAxMCAxMCI+PHBhdGggZmlsbD0iIzAwMDAwMCIgZD0iTTEuOTg4NTY0NTksNi4wMjg5MDMwMSBMMS45ODg1NjQ1OSw0LjAwOTYyMTMxIEMxLjk4ODU2NDU5LDIuMDYzNTQ0NDggMy41NTY0Njk3MiwwLjQ4NTkzNzUgNS40OTA1Nzg3MSwwLjQ4NTkzNzUgQzcuNDI0Njg3NzEsMC40ODU5Mzc1IDguOTkyNTkyODMsMi4wNjM1NDQ0OCA4Ljk5MjU5MjgzLDQuMDA5NjIxMzEgTDguOTkyNTkyODMsOC4wMDEyODkwNyBDOC45OTI1OTI4Myw4LjU1NjQ2ODczIDguNTQ1Mjk4NTYsOS4wMDY1MzA3NiA3Ljk5MzUzMzEsOS4wMDY1MzA3NiBDNy40NDE3Njc2NSw5LjAwNjUzMDc2IDYuOTk0NDczMzcsOC41NTY0Njg3MyA2Ljk5NDQ3MzM3LDguMDAxMjg5MDcgTDYuOTk0NDczMzcsNC4wMDk2MjEzMSBDNi45OTQ0NzMzNywzLjE3MzkwMzc5IDYuMzIxMTU2OCwyLjQ5NjQyMDg4IDUuNDkwNTc4NzEsMi40OTY0MjA4OCBDNC42NjAwMDA2MywyLjQ5NjQyMDg4IDMuOTg2Njg0MDUsMy4xNzM5MDM3OSAzLjk4NjY4NDA1LDQuMDA5NjIxMzEgTDMuOTg2Njg0MDUsNi4wMjg5MDMwMSBMNC40MzYwMTk2NSw2LjAyODkwMzAxIEM0LjUzNzcwMTM1LDYuMDI4OTAzMDEgNC42Mzc1MTU2LDYuMDU4OTIyNjEgNC43MjUwMjUzNyw2LjExNTgyMjgyIEM0Ljk5NDc3NDgxLDYuMjkxMjE4MTEgNS4wODQwNTc2Nyw2LjY3MzcwMDc5IDQuOTI0NDQ0MjIsNi45NzAxMjE4MSBMMy41MjA2MTc0Niw5LjE3OTc2MTY0IEMzLjQ2ODI2Nzc0LDkuMjc2OTgxMjUgMy4zOTI4NzA1OSw5LjM1Njc1MDI3IDMuMzAyNDc4MDEsOS40MTA1NDk4MSBDMy4wMjY4NzI1Myw5LjU3NDU4MzcxIDIuNjgyNDM5MzYsOS40NjIwNDYxMSAyLjUzMzE2NTAxLDkuMTU5MTkwMDQgTDEuMDYxMDg4NDEsNi45NDk1NTAyMSBDMS4wMTYxMzUyLDYuODU4MzQ2NjUgMC45OTI1OTI4MzQsNi43NTYyNjI1MiAwLjk5MjU5MjgzNCw2LjY1MjU0MDU1IEMwLjk5MjU5MjgzNCw2LjMwODExNTA1IDEuMjQ2NjgxNzQsNi4wMjg5MDMwMSAxLjU2MDExNjI5LDYuMDI4OTAzMDEgTDEuOTg4NTY0NTksNi4wMjg5MDMwMSBaIi8+PC9zdmc+";
+    new Image().src = UTURN_LARGE_SVG;
+    new Image().src = UTURN_SMALL_SVG;
     function drawIcons(seg, node, imgs, isLeftDrive = false) {
         if (!seg || !node)
             return;
@@ -3895,15 +3903,12 @@ TODO:<br>
                 x: undefined,
                 y: undefined,
             };
+            let externalGraphic = img.svg;
             if (img.uturn === true) {
-                ulabel = `https://web-assets.waze.com/webapps/wme/${sdk.getWMEVersion()}-${env}/font/989fe58ac11ed7d3/u-turn-small.svg`;
-                usize.x = 0.6;
-                usize.y = 0.6;
-                uoffset.x = -7;
-                uoffset.y = -12;
+                externalGraphic = UTURN_LARGE_SVG;
             }
             if (img.miniuturn === true) {
-                ulabel = `https://web-assets.waze.com/webapps/wme/${sdk.getWMEVersion()}-${env}/font/989fe58ac11ed7d3/u-turn-small.svg`;
+                ulabel = UTURN_SMALL_SVG;
                 usize.x = 0.3;
                 usize.y = 0.25;
                 uoffset.x = -8;
@@ -3913,7 +3918,7 @@ TODO:<br>
                 styleName: "iconStyle",
                 layerName: LTLaneGraphics.name,
                 style: {
-                    externalGraphic: img.svg,
+                    externalGraphic,
                     graphicHeight: featDis.graphicHeight,
                     graphicWidth: featDis.graphicWidth,
                     fillColor: "#26bae8",
@@ -3935,23 +3940,70 @@ TODO:<br>
         });
         // LTLaneGraphics.setZIndex(2890);
     }
+    let lanesTabIconsObserver = null;
+    let observedLanesTabEl = null;
+    function canDisplayLaneGraphics(selection = sdk.Editing.getSelection()) {
+        return (LtSettings.ScriptEnabled &&
+            LtSettings.HighlightsEnable &&
+            LtSettings.IconsEnable &&
+            selection != null &&
+            selection.objectType === "segment" &&
+            selection.ids?.length === 1);
+    }
+    function disconnectLanesTabIconsObserver() {
+        lanesTabIconsObserver?.disconnect();
+        lanesTabIconsObserver = null;
+        observedLanesTabEl = null;
+    }
+    function observeLanesTabForIcons() {
+        if (!canDisplayLaneGraphics()) {
+            disconnectLanesTabIconsObserver();
+            removeLaneGraphics();
+            return;
+        }
+        waitForElementLoaded(".lanes-tab").then((elm) => {
+            if (!canDisplayLaneGraphics()) {
+                disconnectLanesTabIconsObserver();
+                removeLaneGraphics();
+                return;
+            }
+            const lanesTab = elm;
+            if (observedLanesTabEl !== lanesTab) {
+                disconnectLanesTabIconsObserver();
+                observedLanesTabEl = lanesTab;
+                const isLtNode = (node) => node instanceof Element &&
+                    Boolean(node.id.startsWith("lt-") ||
+                        node.id.startsWith("li-del-") ||
+                        node.querySelector("[id^='li-del-'], [id^='lt-']"));
+                lanesTabIconsObserver = new MutationObserver((mutations) => {
+                    const hasWmeMutation = mutations.some((m) => Array.from(m.addedNodes).some((n) => !isLtNode(n)) ||
+                        Array.from(m.removedNodes).some((n) => !isLtNode(n)));
+                    if (hasWmeMutation) {
+                        displayLaneGraphics();
+                    }
+                });
+                lanesTabIconsObserver.observe(lanesTab, { childList: true, subtree: true });
+            }
+            displayLaneGraphics();
+        });
+    }
     function displayLaneGraphics() {
         removeLaneGraphics();
         const selection = sdk.Editing.getSelection();
-        if (!LtSettings.ScriptEnabled ||
-            !LtSettings.UIEnable ||
-            selection == null ||
-            selection?.objectType !== "segment" ||
-            (selection.ids && selection.ids.length !== 1))
+        if (!canDisplayLaneGraphics(selection)) {
             return;
+        }
         const seg = sdk.DataModel.Segments.getById({ segmentId: selection.ids[0] });
-        if (!seg)
+        if (!seg) {
             return;
+        }
         const zoomLevel = sdk.Map.getZoomLevel();
-        if (zoomLevel < 15 ||
-            (seg.roadType !== (LT_ROAD_TYPE.FREEWAY || LT_ROAD_TYPE.MAJOR_HIGHWAY || LT_ROAD_TYPE.MINOR_HIGHWAY) &&
-                zoomLevel < 16))
+        const isHighway = seg.roadType === LT_ROAD_TYPE.FREEWAY ||
+            seg.roadType === LT_ROAD_TYPE.MAJOR_HIGHWAY ||
+            seg.roadType === LT_ROAD_TYPE.MINOR_HIGHWAY;
+        if (zoomLevel < (isHighway ? 15 : 16)) {
             return;
+        }
         let isLeftDrive = false;
         if (seg.primaryStreetId) {
             let primaryStreet = sdk.DataModel.Streets.getById({ streetId: seg.primaryStreetId });

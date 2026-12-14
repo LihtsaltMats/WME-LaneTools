@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME LaneTools
 // @namespace    https://github.com/SkiDooGuy/WME-LaneTools
-// @version      2026.12.07.001
+// @version      2026.12.14.001
 // @description  Adds highlights and tools to WME to supplement the lanes feature
 // @author       SkiDooGuy, Click Saver by HBiede, Heuristics by kndcajun, assistance by jm6087
 // @updateURL    https://update.greasyfork.org/scripts/537219/WME%20LaneTools.meta.js
@@ -11,39 +11,64 @@
 // @match        https://beta.waze.com/editor*
 // @match        https://beta.waze.com/*/editor*
 // @exclude      https://www.waze.com/user/editor*
+// @exclude      https://beta.waze.com/user/editor*
 // @require      https://greasyfork.org/scripts/24851-wazewrap/code/WazeWrap.js
+// @require      https://update.greasyfork.org/scripts/509664/WME%20Utils%20-%20Bootstrap.js
 // @require      https://cdn.jsdelivr.net/npm/@turf/turf@7/turf.min.js
 // @grant        GM_xmlhttpRequest
-// @grant        unsafeWindow
 // @connect      greasyfork.org
 // @contributionURL https://github.com/WazeDev/Thank-The-Authors
 // ==/UserScript==
 
-/* global W */
+/* global bootstrap */
 /* global WazeWrap */
 /* global turf */
 
 // import type { KeyboardShortcut, Node, Pixel, Segment, Selection, Turn, UserSession, WmeSDK, AsyncWmeSDK, SegmentLaneGuidanceDirection } from "wme-sdk-typings";
 // import type { Position } from "geojson";
-// import _ from "underscore";
 // import * as turf from "@turf/turf";
 // import WazeWrap from "https://greasyfork.org/scripts/24851-wazewrap/code/WazeWrap.js";
 
-let sdk: AsyncWmeSDK | null = null;
-unsafeWindow.SDK_INITIALIZED.then(() => {
-    if (!unsafeWindow.getWmeSdk) {
-        throw new Error("SDK is not installed");
+let sdk: AsyncWmeSDK;
+let wmeVersion = "";
+
+async function start() {
+    try {
+        sdk = await bootstrap({
+            scriptId: "wme-lane-tools",
+            mode: "async",
+            scriptUpdateMonitor: {
+                downloadUrl: GM_info.script.downloadURL,
+                metaUrl: GM_info.script.updateURL,
+            },
+        });
+        wmeVersion = await sdk.getWMEVersion();
+        await ltInit();
+    } catch (err) {
+        console.error("LaneTools: Initialization failed.", err);
     }
-    sdk = unsafeWindow.getWmeSdk({
-        scriptId: "wme-lane-tools",
-        scriptName: "WME LaneTools",
-    });
+}
+void start();
 
-    console.log(`SDK v ${sdk.getSDKVersion()} on ${sdk.getWMEVersion()} initialized`);
-    sdk.Events.once({ eventName: "wme-ready" }).then(ltInit);
-});
+function createScanCache(segments: Segment[] = []) {
+    const segMap = new Map<number, Promise<Segment | null>>();
+    for (const s of segments) {
+        segMap.set(s.id, Promise.resolve(s));
+    }
+    return {
+        segments: segMap,
+        nodes: new Map<number, Promise<Node | null>>(),
+        turnsThrough: new Map<number, Promise<Turn[]>>(),
+        turnsFrom: new Map<number, Promise<Turn[]>>(),
+        turnsTo: new Map<number, Promise<Turn[]>>(),
+        streets: new Map<number, Promise<string | undefined>>(),
+        addresses: new Map<number, Promise<any>>(),
+        highlightFeatures: [] as GeoJSON.Feature[],
+        nameFeatures: [] as GeoJSON.Feature[],
+    };
+}
 
-function ltInit() {
+async function ltInit() {
     type LaneDirection = "fwd" | "rev";
     interface LayerDescriptor {
         name: string;
@@ -183,20 +208,15 @@ function ltInit() {
         PASS = 1,
     }
 
-    if (!WazeWrap.Ready) {
-        setTimeout(() => {
-            ltInit();
-        }, 100);
-        return;
-    }
-
     const LANETOOLS_VERSION = `${GM_info.script.version}`;
     const GF_LINK = "https://greasyfork.org/en/scripts/537219-wme-lanetools";
     // const DOWNLOAD_URL = "https://greasyfork.org/en/scripts/537219-wme-lanetools"; // No longer needed.
     const FORUM_LINK = "https://www.waze.com/discuss/t/script-wme-lanetools/53136";
     const LT_UPDATE_NOTES = `NEW:<br>
 UPDATES:<br>
-    - Fix heuristic highlight<br>
+    - Migrate to async WME SDK and WME Utils - Bootstrap<br>
+    - Improve highlight scanning and rendering performance<br>
+    - Fix viewport-edge segment/turn lookup errors during zoom and pan<br>
 KNOWN ISSUE:<br>
     - Issues with Display of the U Turn.
 TODO:<br>
@@ -346,20 +366,25 @@ TODO:<br>
     let MAX_PERP_TO_CONSIDER: number; // Don't even consider perp angles outside of this tolerance
     let MAX_STRAIGHT_TO_CONSIDER: number; // Don't even consider straight angles inside of this tolerance
     let MAX_STRAIGHT_DIF: number; // IN TESTING;  updated 2020-09
-    let lt_scanArea_recursive = 0;
     let highlightScanGeneration = 0;
+    let laneGraphicsGeneration = 0;
+    let scanDebounceTimer: number | null = null;
+    let hadTwoSegSelection = false;
+    const activeEditPanelObservers = new Set<MutationObserver>();
+
+    function cancelPendingDomObservers() {
+        for (const obs of activeEditPanelObservers) {
+            obs.disconnect();
+        }
+        activeEditPanelObservers.clear();
+    }
     let LtSettings: SettingsInterface;
     let strings: TabMenuItem;
-    // let _turnInfo = [];
-    let _turnData = {};
-    let laneCount = 0;
     const LTHighlightLayer: LayerDescriptor = { name: "LT Highlights Layer" };
     const LTNamesLayer: LayerDescriptor = { name: "LT Names Layer" };
     const LTLaneGraphics: LayerDescriptor = { name: "LT Lane Graphics" };
+    const LT_LAYER_NAMES = new Set([LTHighlightLayer.name, LTNamesLayer.name, LTLaneGraphics.name]);
     let _pickleColor: number | undefined;
-    let UpdateObj: new (arg0: Segment | null, arg1: { revLaneCount?: number; fwdLaneCount?: number }) => any;
-    let MultiAction: new () => any;
-    let SetTurn: new (arg0: any, arg1: any) => any;
     let shortcutsDisabled = false;
     let isRBS = false;
     let allowCpyPst = false;
@@ -559,20 +584,13 @@ TODO:<br>
 
     console.log("LaneTools: initializing...");
 
-    function laneToolsBootstrap(tries = 0) {
-        console.log("Lane Tools: Initializing...");
-
-        initLaneTools();
-
-        console.log("Lane Tools: Initialization Finished.");
-    }
-
-    function initLaneTools() {
-        startScriptUpdateMonitor();
-        seaPickle = sdk.State.getUserInfo();
-        UpdateObj = require("Waze/Action/UpdateObject");
-        MultiAction = require("Waze/Action/MultiAction");
-        SetTurn = require("Waze/Model/Graph/Actions/SetTurn");
+    async function initLaneTools() {
+        seaPickle = await sdk.State.getUserInfo();
+        _pickleColor = seaPickle?.rank;
+        if (_pickleColor === undefined || _pickleColor < 0) {
+            console.error("LaneTools: loading error....");
+            return;
+        }
 
         const ltCss = [
             '.lt-wrapper {position:relative;width:100%;font-size:12px;font-family:"Rubik", "Boing-light", sans-serif;user-select:none;}',
@@ -848,49 +866,28 @@ TODO:<br>
             ].join(" ")
         );
 
-        _pickleColor = seaPickle?.rank;
-        const proceedReady = _pickleColor && _pickleColor >= 0;
-
-        if (proceedReady) {
-            // WazeWrap.Interface.Tab("LT", $ltTab.html, setupOptions, "LT");
-            sdk.Sidebar.registerScriptTab().then((r) => {
-                r.tabLabel.innerHTML = "LT";
-                r.tabPane.innerHTML = $ltTab.html;
-                setupOptions().then(() => {
-                    scanArea();
-                    lanesTabSetup();
-                    displayLaneGraphics();
-                });
-            });
-            $(`<style type="text/css">${ltCss}</style>`).appendTo("head");
-            $("#map").append($ltButtons.html());
-            WazeWrap.Interface.ShowScriptUpdate(
-                GM_info.script.name,
-                GM_info.script.version,
-                LT_UPDATE_NOTES,
-                GF_LINK,
-                FORUM_LINK
-            );
-            console.log("LaneTools: loaded");
-        } else {
-            console.error("LaneTools: loading error....");
-        }
+        const tab = await sdk.Sidebar.registerScriptTab();
+        tab.tabLabel.innerHTML = "LT";
+        tab.tabPane.innerHTML = $ltTab.html;
+        $(`<style type="text/css">${ltCss}</style>`).appendTo("head");
+        $("#map").append($ltButtons.html());
+        WazeWrap.Interface.ShowScriptUpdate(
+            GM_info.script.name,
+            GM_info.script.version,
+            LT_UPDATE_NOTES,
+            GF_LINK,
+            FORUM_LINK
+        );
+        await setupOptions();
+        await refreshAll();
+        console.log("LaneTools: loaded");
     }
 
-    function startScriptUpdateMonitor() {
-        try {
-            const updateMonitor = new WazeWrap.Alerts.ScriptUpdateMonitor(
-                GM_info.script.name,
-                GM_info.script.version,
-                GM_info.script.downloadURL,
-                GM_xmlhttpRequest,
-                GM_info.script.updateURL
-            );
-            updateMonitor.start();
-        } catch (ex) {
-            // Report, but don't stop if ScriptUpdateMonitor fails.
-            console.error("WME LaneTools:", ex);
-        }
+    async function refreshAll() {
+        await scanArea();
+        const selection = await sdk.Editing.getSelection();
+        await lanesTabSetup(selection);
+        await displayLaneGraphics(selection);
     }
 
     async function setupOptions() {
@@ -991,35 +988,40 @@ TODO:<br>
         await loadSpreadsheet();
         initLaneGuidanceClickSaver();
 
-        // Layer for highlights
-        sdk.Map.addLayer({
-            layerName: LTHighlightLayer.name,
-            styleRules: styleConfig.styleRules,
-            zIndexing: true,
-            styleContext: styleConfig.styleContext,
-        });
-        sdk.LayerSwitcher.addLayerCheckbox(LTHighlightLayer);
-        sdk.Map.setLayerVisibility({
-            layerName: LTHighlightLayer.name,
-            visibility: LtSettings.highlightsVisible && LtSettings.HighlightsEnable,
-        });
+        const [namesRule, nodeRule, startPointRule, vectorRule, boxRule, iconBoxRule, iconRule] = styleConfig.styleRules;
+        async function registerLayer(
+            layer: LayerDescriptor,
+            styleRules: any[],
+            visibility: boolean,
+            isChecked: boolean = visibility
+        ) {
+            await sdk.Map.addLayer({
+                layerName: layer.name,
+                styleRules,
+                zIndexing: true,
+                styleContext: styleConfig.styleContext,
+            });
+            await sdk.LayerSwitcher.addLayerCheckbox(layer);
+            await sdk.Map.setLayerVisibility({ layerName: layer.name, visibility });
+            await sdk.LayerSwitcher.setLayerCheckboxChecked({ name: layer.name, isChecked });
+        }
 
-        sdk.Map.addLayer({
-            layerName: LTLaneGraphics.name,
-            styleRules: styleConfig.styleRules,
-            zIndexing: true,
-            styleContext: styleConfig.styleContext,
-        });
-        sdk.LayerSwitcher.addLayerCheckbox(LTLaneGraphics);
-        sdk.Map.setLayerVisibility({
-            layerName: LTLaneGraphics.name,
-            visibility: LtSettings.ltGraphicsVisible,
-        });
+        await registerLayer(
+            LTHighlightLayer,
+            [nodeRule, vectorRule],
+            LtSettings.highlightsVisible && LtSettings.HighlightsEnable,
+            LtSettings.highlightsVisible
+        );
+        await registerLayer(LTLaneGraphics, [startPointRule, boxRule, iconBoxRule, iconRule], LtSettings.ltGraphicsVisible);
+        await registerLayer(LTNamesLayer, [namesRule], LtSettings.ltNamesVisible);
 
         sdk.Events.on({
             eventName: "wme-layer-checkbox-toggled",
-            eventHandler: (payload) => {
-                sdk.Map.setLayerVisibility({
+            eventHandler: async (payload) => {
+                if (!LT_LAYER_NAMES.has(payload.name)) {
+                    return;
+                }
+                await sdk.Map.setLayerVisibility({
                     layerName: payload.name,
                     visibility: payload.checked,
                 });
@@ -1030,76 +1032,66 @@ TODO:<br>
                 } else if (payload.name === LTNamesLayer.name) {
                     LtSettings.ltNamesVisible = payload.checked;
                 }
-                saveSettings();
-                if (payload.checked) scanArea();
+                await saveSettings();
+                if (payload.checked) {
+                    if (payload.name === LTLaneGraphics.name) {
+                        await displayLaneGraphics();
+                    } else {
+                        await scanArea();
+                    }
+                }
             },
         });
         sdk.Events.on({
             eventName: "wme-save-finished",
-            eventHandler: (payload) => {
+            eventHandler: async (payload) => {
                 if (payload.success) {
-                    scanArea();
-                    lanesTabSetup();
-                    displayLaneGraphics();
+                    await refreshAll();
                 }
             },
         });
 
-        sdk.Map.addLayer({
-            layerName: LTNamesLayer.name,
-            styleRules: styleConfig.styleRules,
-            zIndexing: true,
-            styleContext: styleConfig.styleContext,
-        });
-        // Layer for lane text
-
-        sdk.LayerSwitcher.addLayerCheckbox(LTNamesLayer);
-        sdk.Map.setLayerVisibility({
-            layerName: LTNamesLayer.name,
-            visibility: LtSettings.ltNamesVisible,
-        });
-
-        sdk.LayerSwitcher.setLayerCheckboxChecked({
-            name: LTLaneGraphics.name,
-            isChecked: LtSettings.ltGraphicsVisible,
-        });
-        sdk.LayerSwitcher.setLayerCheckboxChecked({
-            name: LTHighlightLayer.name,
-            isChecked: LtSettings.highlightsVisible,
-        });
-        sdk.LayerSwitcher.setLayerCheckboxChecked({ name: LTNamesLayer.name, isChecked: LtSettings.ltNamesVisible });
-
         sdk.Events.on({
             eventName: "wme-map-move-end",
             eventHandler: () => {
-                scanArea();
-                lanesTabSetup();
-                displayLaneGraphics();
+                scheduleScanArea();
             },
         });
         sdk.Events.on({
             eventName: "wme-map-zoom-changed",
-            eventHandler: () => {
-                scanArea();
-                displayLaneGraphics();
+            eventHandler: async () => {
+                scheduleScanArea();
+                if (LtSettings.UIEnable && LtSettings.IconsEnable) {
+                    await displayLaneGraphics();
+                }
             },
         });
         sdk.Events.on({
             eventName: "wme-selection-changed",
-            eventHandler: () => {
-                const selected = sdk.Editing.getSelection();
-                if (selected === null) return;
-                scanArea();
-                lanesTabSetup();
-                displayLaneGraphics();
+            eventHandler: async () => {
+                cancelPendingDomObservers();
+                const selected = await sdk.Editing.getSelection();
+                if (selected === null) {
+                    await removeLaneGraphics();
+                    if (hadTwoSegSelection) {
+                        hadTwoSegSelection = false;
+                        await scanArea();
+                    }
+                    return;
+                }
+                const isTwoSeg = selected.objectType === "segment" && selected.ids.length >= 2;
+                if (isTwoSeg || hadTwoSegSelection) {
+                    hadTwoSegSelection = isTwoSeg;
+                    await scanArea();
+                }
+                await lanesTabSetup(selected);
+                await displayLaneGraphics(selected);
             },
         });
         sdk.Events.on({
             eventName: "wme-map-data-loaded",
             eventHandler: () => {
-                scanArea();
-                lanesTabSetup();
-                displayLaneGraphics();
+                scheduleScanArea();
             },
         });
 
@@ -1111,7 +1103,7 @@ TODO:<br>
                 callback: toggleHighlights,
                 shortcutKeys: "",
             };
-            sdk.Shortcuts.createShortcut(enableHighlightsShortcut);
+            await sdk.Shortcuts.createShortcut(enableHighlightsShortcut);
 
             const enableUIEnhancementsShortcut: KeyboardShortcut = {
                 callback: toggleUIEnhancements,
@@ -1119,7 +1111,7 @@ TODO:<br>
                 description: "Toggle UI Enhancements",
                 shortcutKeys: "",
             };
-            sdk.Shortcuts.createShortcut(enableUIEnhancementsShortcut);
+            await sdk.Shortcuts.createShortcut(enableUIEnhancementsShortcut);
 
             const enableHeuristicsShortcut: KeyboardShortcut = {
                 callback: toggleLaneHeuristicsChecks,
@@ -1127,7 +1119,7 @@ TODO:<br>
                 description: "Toggle heuristic highlights",
                 shortcutKeys: "",
             };
-            sdk.Shortcuts.createShortcut(enableHeuristicsShortcut);
+            await sdk.Shortcuts.createShortcut(enableHeuristicsShortcut);
 
             const enableScriptShortcut: KeyboardShortcut = {
                 shortcutId: "enableScript",
@@ -1135,7 +1127,7 @@ TODO:<br>
                 callback: toggleScript,
                 shortcutKeys: "",
             };
-            sdk.Shortcuts.createShortcut(enableScriptShortcut);
+            await sdk.Shortcuts.createShortcut(enableScriptShortcut);
 
         } catch (e) {
             console.log("LT: Error creating shortcuts. This feature will be disabled.");
@@ -1158,7 +1150,7 @@ TODO:<br>
             updateShortcutLabels();
         }, 50);
         setHeuristics();
-        setLocalisation();
+        await setLocalisation();
 
         if (_pickleColor && _pickleColor > 0) {
             let featureList = "LaneTools: The following special access features are enabled: ";
@@ -1166,8 +1158,8 @@ TODO:<br>
             const quickTog = $("#lt-trans-quickTog");
             quickTog.attr("data-original-title", `${strings.selAllTooltip}`);
             quickTog.tooltip();
-            _.each(RBSArray, (u) => {
-                if (seaPickle !== null && u[0] === seaPickle.userName) {
+            for (const u of Object.values(RBSArray)) {
+                if (Array.isArray(u) && seaPickle !== null && u[0] === seaPickle.userName) {
                     if (u[1] === "1") {
                         isRBS = true;
                     }
@@ -1175,7 +1167,7 @@ TODO:<br>
                         allowCpyPst = true;
                     }
                 }
-            });
+            }
             if (isRBS) {
                 $("#lt-serverSelectContainer").css("display", "block");
                 featureList += "RBS Heuristics";
@@ -1199,23 +1191,6 @@ TODO:<br>
                     .on("mouseleave", function () {
                         $(this).css("background-color", "#eeeeee");
                     });
-                // $('#lt-cpy-pst').css('display', 'block');
-                // $('.lt-Toolbar-Container').draggable({ containment: 'parent', zIndex: '100' });
-                // WazeWrap.Events.register('selectionchanged', null, displayToolbar);
-                $(".lt-toolbar-button").on("click", function () {
-                    if ($(this)[0].id === "copyA-button") {
-                        copyLaneInfo("A");
-                    }
-                    if ($(this)[0].id === "copyB-button") {
-                        copyLaneInfo("B");
-                    }
-                    if ($(this)[0].id === "pasteA-button") {
-                        pasteLaneInfo("A");
-                    }
-                    if ($(this)[0].id === "pasteB-button") {
-                        pasteLaneInfo("B");
-                    }
-                });
                 featureList = isRBS ? `${featureList}, Copy/Paste` : `${featureList}Copy/Paste`;
             }
             if (isRBS || allowCpyPst) {
@@ -1228,69 +1203,33 @@ TODO:<br>
         $(".lt-checkbox").on("click", function () {
             const settingName = $(this)[0].id.substring(3);
             LtSettings[settingName] = (this as HTMLInputElement).checked;
-            saveSettings();
+            void saveSettings();
         });
         $(".lt-color-input").on("change", function () {
             const settingName: string = $(this)[0].id.substring(3);
             LtSettings[settingName] = (this as HTMLInputElement).value;
-            saveSettings();
+            void saveSettings();
             $(`#lt-${settingName}`).css("border", `2px solid ${(this as HTMLInputElement).value}`);
-            removeHighlights();
-            scanArea();
+            void scanArea();
         });
         $("#lt-ScriptEnabled").on("click", () => {
             if (LtSettings.ScriptEnabled) {
-                scanArea();
+                void scanArea();
             } else {
-                removeHighlights();
-                removeLaneGraphics();
+                void removeHighlights();
+                void removeLaneGraphics();
             }
         });
-        highlights.on("click", () => {
-            if (LtSettings.HighlightsEnable) {
-                scanArea();
-            } else {
-                removeHighlights();
-            }
-            scanArea();
-        });
-        $("#lt-LabelsEnable").on("click", () => {
-            if (LtSettings.LabelsEnable) {
-                scanArea();
-            } else {
-                removeHighlights();
-                scanArea();
-            }
-        });
-        $("#lt-NodesEnable").on("click", () => {
-            if (LtSettings.NodesEnable) {
-                scanArea();
-            } else {
-                removeHighlights();
-                scanArea();
-            }
-        });
-        $("#lt-LIOEnable").on("click", () => {
-            if (getId("lt-LIOEnable")?.checked) {
-                scanArea();
-            } else {
-                removeHighlights();
-                scanArea();
-            }
+        $(
+            "#lt-HighlightsEnable, #lt-LabelsEnable, #lt-NodesEnable, #lt-LIOEnable, #lt-highlightOverride, #lt-LaneHeuristicsChecks, #lt-LaneHeurPosHighlight, #lt-LaneHeurNegHighlight"
+        ).on("click", () => {
+            void scanArea();
         });
         $("#lt-IconsEnable").on("click", () => {
             if (LtSettings.IconsEnable) {
-                displayLaneGraphics();
+                void displayLaneGraphics();
             } else {
-                removeLaneGraphics();
-            }
-        });
-        $("#lt-highlightOverride").on("click", () => {
-            if (LtSettings.highlightOverride) {
-                scanArea();
-            } else {
-                removeHighlights();
-                scanArea();
+                void removeLaneGraphics();
             }
         });
         colorTitle.on("click", () => {
@@ -1301,7 +1240,7 @@ TODO:<br>
         });
         $("#lt-UIEnable").on("click", () => {
             $("#lt-UI-wrapper").toggle();
-            removeLaneGraphics();
+            void removeLaneGraphics();
         });
         highlights.on("click", () => {
             $("#lt-highlights-wrapper").toggle();
@@ -1309,44 +1248,21 @@ TODO:<br>
         heurChecks.on("click", () => {
             $("#lt-heur-wrapper").toggle();
         });
-        heurChecks.on("click", () => {
-            if (getId("lt-LaneHeuristicsChecks")?.checked) {
-                scanArea();
-            } else {
-                removeHighlights();
-                scanArea();
-            }
-        });
-        $("#lt-LaneHeurPosHighlight").on("click", () => {
-            if (LtSettings.LaneHeurPosHighlight) {
-                scanArea();
-            } else {
-                removeHighlights();
-                scanArea();
-            }
-        });
-        $("#lt-LaneHeurNegHighlight").on("click", () => {
-            if (LtSettings.LaneHeurNegHighlight) {
-                scanArea();
-            } else {
-                removeHighlights();
-                scanArea();
-            }
-        });
         $("#lt-serverSelect").on("click", () => {
             setHeuristics();
-            removeHighlights();
-            scanArea();
+            void scanArea();
         });
 
         // Watches for the shortcut dialog to close and updates UI
         const el = $.fn.hide;
         $.fn.hide = function () {
-            this.trigger("hide");
+            if (this.is("#keyboard-dialog")) {
+                this.trigger("hide");
+            }
             return el.apply(this, arguments);
         };
         $("#keyboard-dialog").on("hide", () => {
-            checkShortcutsChanged();
+            void checkShortcutsChanged();
         });
 
         colorTitle.tooltip();
@@ -1512,7 +1428,7 @@ TODO:<br>
         // for (const name in W.accelerators.Actions) {
         //     const { shortcut, group } = W.accelerators.Actions[name];
         //     if (group === "wmelt") {
-        for (const shortcut of sdk.Shortcuts.getAllShortcuts()) {
+        for (const shortcut of await sdk.Shortcuts.getAllShortcuts()) {
             if (shortcut.shortcutKeys !== null) localSettings[shortcut.shortcutId] = shortcut.shortcutKeys;
         }
 
@@ -1550,11 +1466,11 @@ TODO:<br>
             )
                 .done(async (transArray) => {
                     if (transArray.values.length > 0) {
-                        _.each(transArray.values, (t) => {
+                        for (const t of transArray.values) {
                             if (!TAB_TRANSLATIONS[t[1]] && Number.parseInt(t[2], 10) === 1) {
                                 TAB_TRANSLATIONS[t[1]] = JSON.parse(t[0]);
                             }
-                        });
+                        }
                     } else {
                         translationsFailFunc(null, null, "Failed to get any translations");
                     }
@@ -1570,11 +1486,11 @@ TODO:<br>
             )
                 .done((configurationSettings) => {
                     if (configurationSettings.values.length > 0) {
-                        _.each(configurationSettings.values, (v) => {
+                        for (const v of configurationSettings.values) {
                             if (!configArray[v[1]]) {
                                 configArray[v[1]] = JSON.parse(v[0]);
                             }
-                        });
+                        }
                         connected = true;
                     } else {
                         settingsFailFunc();
@@ -1605,20 +1521,19 @@ TODO:<br>
         }
 
         if (connected) {
-            _.each(configArray, (serverKey) => {
+            for (const serverKey of Object.values(configArray)) {
                 for (const k in serverKey) {
                     if (serverKey.hasOwnProperty(k)) {
                         const keyValue = serverKey[k];
                         serverKey[k] = Number.parseFloat(keyValue);
                     }
                 }
-            });
+            }
         }
     }
 
-    function setLocalisation() {
-        // langLocality = I18n.currentLocale().toLowerCase();
-        const locale = sdk.Settings.getLocale();
+    async function setLocalisation() {
+        const locale = await sdk.Settings.getLocale();
         LANG = locale.localeCode.toLowerCase();
         if (!(LANG in TAB_TRANSLATIONS)) langLocality = "en-us";
         else langLocality = LANG;
@@ -1707,22 +1622,20 @@ TODO:<br>
     }
 
     // Checks the WME value of a shortcut (from the shortcut menu) against the scripts value and saves if they are different
-    function checkShortcutsChanged() {
+    async function checkShortcutsChanged() {
         let triggerSave = false;
-        for (const shortcut of sdk.Shortcuts.getAllShortcuts()) {
+        for (const shortcut of await sdk.Shortcuts.getAllShortcuts()) {
             if (LtSettings[shortcut.shortcutId] !== shortcut.shortcutKeys) {
                 triggerSave = true;
                 console.log(
-                    `LaneTools: Stored shortcut ${name}: ${LtSettings[shortcut.shortcutId]} changed to ${shortcut.shortcutKeys}`
+                    `LaneTools: Stored shortcut ${shortcut.shortcutId}: ${LtSettings[shortcut.shortcutId]} changed to ${shortcut.shortcutKeys}`
                 );
                 break;
             }
         }
         if (triggerSave) {
-            saveSettings();
-            setTimeout(() => {
-                updateShortcutLabels();
-            }, 200);
+            await saveSettings();
+            updateShortcutLabels();
         }
     }
 
@@ -1784,70 +1697,73 @@ TODO:<br>
     // function getLegacySegObj(id) {
     //     return W.model.segments.getObjectById(id);
     // }
-    async function getSegObj(id: number | null | undefined): Promise<Segment | null> {
-        if (!id) return null;
-        return sdk.DataModel.Segments.getById({ segmentId: id });
+    type ScanCache = ReturnType<typeof createScanCache>;
+    type CacheBucket = Exclude<keyof ScanCache, "highlightFeatures" | "nameFeatures">;
+    let activeScanCache: ScanCache | null = null;
+
+    function cachedLookup<T>(
+        bucket: CacheBucket,
+        key: number | null | undefined,
+        fetcher: (id: number) => Promise<T>,
+        fallback: T
+    ): Promise<T> {
+        if (key == null) {
+            return Promise.resolve(fallback);
+        }
+        const run = () =>
+            fetcher(key).catch((err) => {
+                lt_log(`Error in ${bucket} lookup for ${key}: ${err}`, VERBOSITY.DEBUG);
+                return fallback;
+            });
+        if (!activeScanCache) {
+            return run();
+        }
+        let p = activeScanCache[bucket].get(key) as Promise<T> | undefined;
+        if (!p) {
+            p = run();
+            activeScanCache[bucket].set(key, p as any);
+        }
+        return p;
     }
 
-    async function getNodeObj(id: number | null): Promise<Node | null> {
-        if (id === null) return null;
-        return sdk.DataModel.Nodes.getById({ nodeId: id });
-    }
+    const getSegment = (id: number | null | undefined) =>
+        cachedLookup<Segment | null>("segments", id || null, (segmentId) => sdk.DataModel.Segments.getById({ segmentId }), null);
+    const getSelectedSegment = (selection: Selection | null | undefined) =>
+        isSegmentSelected(selection) ? getSegment(selection?.ids[0]) : Promise.resolve(null);
+    const getNode = (id: number | null | undefined) =>
+        cachedLookup<Node | null>("nodes", id, (nodeId) => sdk.DataModel.Nodes.getById({ nodeId }), null);
+    const getTurnsThroughNode = (id: number | null | undefined) =>
+        cachedLookup<Turn[]>("turnsThrough", id, (nodeId) => sdk.DataModel.Turns.getTurnsThroughNode({ nodeId }), []);
+    const getTurnsFromSegment = (id: number) =>
+        cachedLookup<Turn[]>("turnsFrom", id, (segmentId) => sdk.DataModel.Turns.getTurnsFromSegment({ segmentId }), []);
+    const getTurnsToSegment = (id: number) =>
+        cachedLookup<Turn[]>("turnsTo", id, (segmentId) => sdk.DataModel.Turns.getTurnsToSegment({ segmentId }), []);
+    const getStreetName = (id: number | null | undefined) =>
+        cachedLookup<string | undefined>("streets", id, (streetId) => sdk.DataModel.Streets.getById({ streetId }).then((st) => st?.name), undefined);
+    const getSegmentAddress = (seg: Segment | null) =>
+        cachedLookup("addresses", seg?.primaryStreetId == null ? null : seg.id, (segmentId) => sdk.DataModel.Segments.getAddress({ segmentId }), { street: null, country: null });
 
     // function getLegacyNodeObj(id) {
     //     return W.model.nodes.getObjectById(id);
     // }
 
-    function lanesTabSetup() {
-        // hook into edit panel on the left
-        if (getId("edit-panel")?.getElementsByTagName("wz-tabs").length === 0) {
-            setTimeout(lanesTabSetup, 500);
-            //console.log('Edit panel not yet loaded.');
+    async function lanesTabSetup(existingSelection?: Selection | null) {
+        if (!LtSettings.UIEnable || !LtSettings.ScriptEnabled) {
             return;
         }
-
-        // const selSeg = W.selectionManager.getSelectedWMEFeatures();
-        const selection = sdk.Editing.getSelection();
+        const selection = existingSelection !== undefined ? existingSelection : await sdk.Editing.getSelection();
+        if (!isSegmentSelected(selection) || selection?.ids.length !== 1) {
+            return;
+        }
+        // hook into edit panel on the left
+        if (getId("edit-panel")?.getElementsByTagName("wz-tabs").length === 0) {
+            await waitForElementLoaded("wz-tabs");
+        }
+        cancelPendingDomObservers();
         let fwdDone = false;
         let revDone = false;
         let isRotated = false;
         let expandEditTriggered = false;
-
-        // Highlights junction node when hovering over left panel
-        function hoverNodeTo() {
-            // W.model.nodes.getObjectById(W.selectionManager.getSegmentSelection().segments[0].attributes.toNodeID)
-            //     .attributes.geometry;
-            //        W.model.nodes.get(W.selectionManager.getSegmentSelection().segments[0].attributes.toNodeID).attributes.geometry
-            const selSeg: Segment | null = isSegmentSelected(selection)
-                ? sdk.DataModel.Segments.getById({ segmentId: selection?.ids[0] as number })
-                : null;
-            const nodeB = selSeg?.toNodeId ? sdk.DataModel.Nodes.getById({ nodeId: selSeg.toNodeId }) : null;
-            nodeB && document.getElementById(nodeB?.id.toString());
-            // document.getElementById(
-            //     W.model.nodes.getObjectById(W.selectionManager.getSegmentSelection().segments[0].attributes.toNodeID)
-            //         .attributes.geometry.id
-            // );
-            //        document.getElementById(W.model.nodes.get(W.selectionManager.getSegmentSelection().segments[0].attributes.toNodeID).attributes.geometry.id)
-            console.log("hovering to B");
-        }
-
-        function hoverNodeFrom() {
-            // W.model.nodes.getObjectById(W.selectionManager.getSegmentSelection().segments[0].attributes.fromNodeID)
-            //     .attributes.geometry;
-            const selSeg: Segment | null = isSegmentSelected(selection)
-                ? sdk.DataModel.Segments.getById({ segmentId: selection?.ids[0] as number })
-                : null;
-
-            const nodeA = selSeg?.fromNodeId ? sdk.DataModel.Nodes.getById({ nodeId: selSeg.fromNodeId }) : null;
-            nodeA && document.getElementById(nodeA?.id.toString());
-            //        W.model.nodes.get(W.selectionManager.getSegmentSelection().segments[0].attributes.fromNodeID).attributes.geometry
-            // document.getElementById(
-            //     W.model.nodes.getObjectById(W.selectionManager.getSegmentSelection().segments[0].attributes.fromNodeID)
-            //         .attributes.geometry.id
-            // );
-            //        document.getElementById(W.model.nodes.get(W.selectionManager.getSegmentSelection().segments[0].attributes.fromNodeID).attributes.geometry.id)
-            console.log("hovering to A");
-        }
 
         function showAddLaneGuidance(laneDir: LaneDirection) {
             insertSelAll(laneDir);
@@ -1858,45 +1774,37 @@ TODO:<br>
             // if (getId("lt-AddTIO")?.checked) addTIOUI(laneDir);
         }
 
-        function updateUI(waitToFinish: boolean = true) {
-            // if (eventInfo !== null) {
-            //     eventInfo.stopPropagation();
-            // }
-            //        if (getId('lt-ReverseLanesIcon').checked && !isRotated) {
-            //            rotateArrows();
-            //        }
+        async function updateUI(waitToFinish: boolean = true) {
             if (waitToFinish) {
-                waitForElementLoaded(
+                void waitForElementLoaded(
                     ".fwd-lanes > div.lane-instruction.lane-instruction-to > div.instruction > div.lane-edit > .edit-lane-guidance"
                 ).then((elem) => {
                     $(elem as HTMLButtonElement).off("click");
                     $(elem as HTMLButtonElement).on("click", () => {
                         showAddLaneGuidance("fwd");
                     });
-                    updateUI(false);
+                    void updateUI(false);
                 });
 
-                waitForElementLoaded(
+                void waitForElementLoaded(
                     ".rev-lanes > div.lane-instruction.lane-instruction-to > div.instruction > div.lane-edit > .edit-lane-guidance"
                 ).then((elem) => {
                     $(elem as HTMLButtonElement).off("click");
                     $(elem as HTMLButtonElement).on("click", () => {
                         showAddLaneGuidance("rev");
                     });
-                    updateUI(false);
+                    void updateUI(false);
                 });
                 return;
             }
 
             if (LtSettings.highlightCSIcons) {
-                colorCSDir();
+                await colorCSDir();
             }
 
             // Add delete buttons and preselected lane number buttons to UI
             if (_pickleColor && _pickleColor >= 1) {
-                const selSeg: Segment | null = isSegmentSelected(selection)
-                    ? sdk.DataModel.Segments.getById({ segmentId: selection?.ids[0] })
-                    : null;
+                const selSeg = await getSelectedSegment(selection);
 
                 if (getId("li-del-opp-btn")) $("#li-del-opp-btn").remove();
                 if (getId("li-del-fwd-btn")) $("#li-del-fwd-btn").remove();
@@ -1976,30 +1884,23 @@ TODO:<br>
                     );
                 }
 
-                $("#li-del-fwd-btn").on("click", () => {
-                    delLanes("fwd");
-                    fwdDone = true;
-                    setTimeout(() => {
-                        updateUI();
-                    }, 200);
-                });
-                $("#li-del-rev-btn").on("click", () => {
-                    delLanes("rev");
-                    revDone = true;
-                    setTimeout(() => {
-                        updateUI();
-                    }, 200);
-                });
-                $("#li-del-opp-btn").on("click", function () {
-                    const dir = $(this).prop("title");
-                    delLanes(dir);
+                const handleDeleteLanes = async (dir: LaneDirection) => {
+                    await delLanes(dir);
                     if (dir === "rev") {
                         revDone = true;
                     } else {
                         fwdDone = true;
                     }
-
-                    updateUI();
+                    await updateUI();
+                };
+                $("#li-del-fwd-btn").on("click", () => {
+                    void handleDeleteLanes("fwd");
+                });
+                $("#li-del-rev-btn").on("click", () => {
+                    void handleDeleteLanes("rev");
+                });
+                $("#li-del-opp-btn").on("click", function () {
+                    void handleDeleteLanes($(this).prop("title"));
                 });
             }
 
@@ -2017,19 +1918,19 @@ TODO:<br>
             const revLanes = $(".rev-lanes");
             fwdLanes.find(".apply-button.waze-btn.waze-btn-blue").on("click", () => {
                 fwdDone = true;
-                updateUI();
+                void updateUI();
             });
             revLanes.find(".apply-button.waze-btn.waze-btn-blue").on("click", () => {
                 revDone = true;
-                updateUI();
+                void updateUI();
             });
             fwdLanes.find(".cancel-button").on("click", () => {
                 fwdDone = true;
-                updateUI();
+                void updateUI();
             });
             revLanes.find(".cancel-button").on("click", () => {
                 revDone = true;
-                updateUI();
+                void updateUI();
             });
         }
 
@@ -2130,7 +2031,7 @@ TODO:<br>
                     const prependElement = $(prependSelector);
                     prependElement.prepend(addLanesItem);
                     setupLaneCountControls(lanes, classNamesList);
-                    $(".lt-add-lanes").on("click", function () {
+                    $(`.lt-add-lanes.${laneDir}`).off("click.lt").on("click.lt", function () {
                         const numAddStr = $(this).text();
                         const numAdd: number = Number.parseInt(numAddStr, 10);
                         if ($(this).hasClass(`lt-add-lanes ${laneDir}`)) {
@@ -2152,7 +2053,7 @@ TODO:<br>
                 });
             }
 
-            $(".lt-add-Width").on("click", function () {
+            $(`.lt-add-Width.${laneDir}`).off("click.lt").on("click.lt", function () {
                 const numAddStr: string = $(this).text();
                 const numAdd: number = Number.parseInt(numAddStr, 10);
                 if ($(this).hasClass(`lt-add-Width ${laneDir}`)) {
@@ -2227,14 +2128,13 @@ TODO:<br>
         }
 
         async function colorCSDir() {
-            const selSeg: Segment | null =
-                isSegmentSelected(selection) && selection?.objectType === "segment"
-                    ? sdk.DataModel.Segments.getById({ segmentId: selection.ids[0] })
-                    : null;
+            const selSeg = await getSelectedSegment(selection);
 
-            if (!selSeg) return;
-            const fwdNode = await getNodeObj(selSeg?.toNodeId);
-            const revNode = await getNodeObj(selSeg?.fromNodeId);
+            if (!selSeg) {
+                return;
+            }
+            const fwdNode = await getNode(selSeg?.toNodeId);
+            const revNode = await getNode(selSeg?.fromNodeId);
 
             const fwdConfig: LaneConfiguration = await checkLanesConfiguration(
                 selSeg,
@@ -2292,40 +2192,23 @@ TODO:<br>
             isRotated = true;
         }
         // Begin lanes tab enhancements
-        if (LtSettings.UIEnable && LtSettings.ScriptEnabled) {
-            if (isSegmentSelected(selection)) {
-                // Check to ensure that there is only one segment object selected, then setup click event
-                waitForElementLoaded(".lanes-tab").then((elm) => {
-                    formatLanesTab(LtSettings.AutoLanesTab || elm.isActive);
-                });
-                //$('.lanes-tab').on("click",(event) => {
-                //    fwdDone = false;
-                //    revDone = false;
-                //    updateUI(event);
-                //});
-            } else if (selection && selection.ids.length === 2) {
-                // We have exactly TWO features selected.  Check heuristics and highlight
-                scanHeuristicsCandidates(selection);
-            }
-        }
+        void waitForElementLoaded(".lanes-tab").then((elm) => {
+            formatLanesTab(LtSettings.AutoLanesTab || (elm as { isActive?: boolean }).isActive);
+        });
 
         function formatLanesTab(clickTab = false, tries = 0) {
-            if ($(".tabs-labels > div:nth-child(3)", $(".segment-edit-section > wz-tabs")[0].shadowRoot?.getRootNode()).length > 0) {
+            const $tabBtn = $(".tabs-labels > div:nth-child(3)", $(".segment-edit-section > wz-tabs")[0]?.shadowRoot?.getRootNode());
+            if ($tabBtn.length > 0) {
                 fwdDone = false;
                 revDone = false;
-                $(".tabs-labels > div:nth-child(3)", $(".segment-edit-section > wz-tabs")[0].shadowRoot?.getRootNode()).on(
-                    "click",
-                    () => {
-                        fwdDone = false;
-                        revDone = false;
-                        updateUI();
-                    }
-                );
+                $tabBtn.off("click.lt").on("click.lt", () => {
+                    fwdDone = false;
+                    revDone = false;
+                    void updateUI();
+                });
                 if (clickTab) {
                     // If the auto open lanes option is enabled, initiate a click event on the Lanes tab element
-                    $(".tabs-labels > div:nth-child(3)", $(".segment-edit-section > wz-tabs")[0].shadowRoot?.getRootNode()).trigger(
-                        "click"
-                    );
+                    $tabBtn.trigger("click");
                 }
             } else if (tries < 500) {
                 setTimeout(() => {
@@ -2354,24 +2237,6 @@ TODO:<br>
         $("#lt-LaneHeuristicsChecks").trigger("click");
     }
 
-    function displayToolbar() {
-        const objSelected: Selection | null = sdk.Editing.getSelection();
-        const scriptEnabled = LtSettings.ScriptEnabled;
-        const copyEnable = LtSettings.CopyEnable;
-        if (scriptEnabled && copyEnable && copyEnable && objSelected && objSelected.ids.length === 1) {
-            if (objSelected.objectType === "segment") {
-                const map = sdk.Map.getMapViewportElement();
-                $("#lt-toolbar-container").css({
-                    display: "block",
-                    left: map.width() * 0.1,
-                    top: map.height() * 0.1,
-                });
-            }
-        } else {
-            $("#lt-toolbar-container").css("display", "none");
-        }
-    }
-
     function getId(ele: string): HTMLInputElement | null {
         return document.getElementById(ele) as HTMLInputElement;
     }
@@ -2381,23 +2246,42 @@ TODO:<br>
     }
 
     function isSegmentSelected(selection: Selection | null | undefined): boolean {
-        return (selection && selection !== null && selection.objectType === "segment") || false;
+        return selection?.objectType === "segment";
     }
-    // returns true if object is within window  bounds and above zoom threshold
-    function onScreen(obj: Segment | Node | null | undefined, curZoomLevel: number) {
+    // returns true if object is within window bounds and above zoom threshold
+    function onScreen(obj: Segment | Node | null | undefined, curZoomLevel: number, mapExtent: number[] | null = null) {
         if (!obj || !obj.geometry) {
             return false;
         }
 
-        // Either FREEWAY or Zoom >=4
-        if (curZoomLevel >= MIN_ZOOM_NON_FREEWAY || (isSegment(obj) && obj.roadType === LT_ROAD_TYPE.FREEWAY)) {
-            // var ext = W.map.getOLExtent();
-            var ext = sdk.Map.getMapExtent();
-
-            return true;
+        // Either FREEWAY or Zoom >= MIN_ZOOM_NON_FREEWAY
+        if (!(curZoomLevel >= MIN_ZOOM_NON_FREEWAY || (isSegment(obj) && obj.roadType === LT_ROAD_TYPE.FREEWAY))) {
+            return false;
         }
 
-        return false;
+        if (Array.isArray(mapExtent) && mapExtent.length === 4) {
+            const [left, bottom, right, top] = mapExtent;
+            if (obj.geometry.type === "Point") {
+                const [lon, lat] = obj.geometry.coordinates;
+                return lon >= left && lon <= right && lat >= bottom && lat <= top;
+            }
+            if (obj.geometry.type === "LineString") {
+                const coords = obj.geometry.coordinates;
+                let minLon = Infinity;
+                let maxLon = -Infinity;
+                let minLat = Infinity;
+                let maxLat = -Infinity;
+                for (const [lon, lat] of coords) {
+                    if (lon < minLon) minLon = lon;
+                    if (lon > maxLon) maxLon = lon;
+                    if (lat < minLat) minLat = lat;
+                    if (lat > maxLat) maxLat = lat;
+                }
+                return maxLon >= left && minLon <= right && maxLat >= bottom && minLat <= top;
+            }
+        }
+
+        return true;
     }
 
     // borrowed from JAI
@@ -2465,102 +2349,55 @@ TODO:<br>
         //    return segment.geometry.components[segment.geometry.components.length - 2];
     }
 
-    function delLanes(dir: LaneDirection) {
-        // const selObjs = W.selectionManager.getSelectedWMEFeatures();
-        // const selSeg = selObjs[0]._wmeObject;
-        // const turnGraph = W.model.getTurnGraph();
-        // const mAction = new MultiAction();
-        const selection: Selection | null = sdk.Editing.getSelection();
-        const selSeg: Segment | null = isSegmentSelected(selection)
-            ? sdk.DataModel.Segments.getById({ segmentId: selection?.ids[0] })
-            : null;
-        if (selSeg === null) return;
-        // let node;
-        // let conSegs;;
-        // let turns: Turn[] | null = null;
+    async function delLanes(dir: LaneDirection) {
+        const selection: Selection | null = await sdk.Editing.getSelection();
+        const selSeg = await getSelectedSegment(selection);
+        if (selSeg === null) {
+            return;
+        }
         let laneDirection: SegmentLaneGuidanceDirection | undefined;
-
-        //    mAction.setModel(W.model);
 
         if (dir === "fwd") {
             laneDirection = "A_TO_B";
-            // updates.fwdLaneCount = 0;
-            // node = getLegacyNodeObj(selSeg.attributes.toNodeID);
-            // conSegs = node.getSegmentIds();
-            // if(selSeg.toNodeId === null){
-            //     lt_log("Segment has no toNodeId, cannot delete forward lanes", VERBOSITY.INFO);
-            //     return;
-            // }
-            // turns = sdk.DataModel.Turns.getTurnsThroughNode({nodeId: selSeg.toNodeId});
-
-            // const fwdLanes = $('.fwd-lanes');
-            // fwdLanes.find('.form-control').val(0);
-            // fwdLanes.find('.form-control').trigger("change");
         }
         if (dir === "rev") {
             laneDirection = "B_TO_A";
-            // if(selSeg.fromNodeId === null){
-            //     lt_log("Segment has no toNodeId, cannot delete forward lanes", VERBOSITY.INFO);
-            //     return;
-            // }
-            // turns = sdk.DataModel.Turns.getTurnsThroughNode({nodeId: selSeg.fromNodeId});
-
-            // updates.revLaneCount = 0;
-            // node = getLegacyNodeObj(selSeg.attributes.fromNodeID);
-            // conSegs = node.getSegmentIds();
-            // const revLanes = $('.rev-lanes');
-            // revLanes.find('.form-control').val(0);
-            // revLanes.find('.form-control').trigger("change");
         }
 
         if (!laneDirection) {
             lt_log("Invalid lane direction for deleting lanes", VERBOSITY.INFO);
             return;
         }
-        // mAction.doSubAction(W.model, new UpdateObj(selSeg, updates));
-        sdk.DataModel.Turns.setSegmentTurnsLaneCount({
+        await sdk.DataModel.Turns.setSegmentTurnsLaneCount({
             laneCount: 0,
             laneDirection: laneDirection,
             segmentId: selSeg.id,
         });
-
-        // for (const turn of turns) {
-        //     turn.
-        //     let turnStatus = turnGraph.getTurnThroughNode(node, selSeg, getLegacySegObj(conSegs[i]));
-        //     let turnData = turnStatus.getTurnData();
-
-        //     if (turnData.hasLanes()) {
-        //         turnData = turnData.withLanes();
-        //         turnStatus = turnStatus.withTurnData(turnData);
-
-        //         mAction.doSubAction(W.model, new SetTurn(turnGraph, turnStatus));
-        //     }
-        // }
-
-        // mAction._description = "Deleted lanes and turn associations";
-        // W.model.actionManager.add(mAction);
     }
 
-    function removeHighlights() {
-        highlightScanGeneration++;
-        sdk.Map.removeAllFeaturesFromLayer({ layerName: LTHighlightLayer.name });
-        sdk.Map.removeAllFeaturesFromLayer({ layerName: LTNamesLayer.name });
+    async function removeHighlights(): Promise<number> {
+        const generation = ++highlightScanGeneration;
+        await Promise.all([
+            sdk.Map.removeAllFeaturesFromLayer({ layerName: LTHighlightLayer.name }),
+            sdk.Map.removeAllFeaturesFromLayer({ layerName: LTNamesLayer.name }),
+        ]);
+        return generation;
     }
 
-    function removeLaneGraphics() {
-        sdk.Map.removeAllFeaturesFromLayer({ layerName: LTLaneGraphics.name });
+    async function removeLaneGraphics(): Promise<number> {
+        const generation = ++laneGraphicsGeneration;
+        await sdk.Map.removeAllFeaturesFromLayer({ layerName: LTLaneGraphics.name });
+        return generation;
     }
 
     function applyName(geo: GeoJSON.Position, fwdLnsCount: number, revLnsCount: number) {
-        // if (!fwdLnsCount) fwdLnsCount = 0;
-        // if (!revLnsCount) revLnsCount = 0;
         const laneNum = `${fwdLnsCount} / ${revLnsCount}`;
         const lnLabel: GeoJSON.Feature = turf.point(
             geo,
             { styleName: "nameStyle", layerName: LTNamesLayer.name, style: { laneNumLabel: laneNum } },
             { id: `point_${geo.toString()}` }
         );
-        sdk.Map.addFeatureToLayer({ feature: lnLabel, layerName: LTNamesLayer.name });
+        activeScanCache?.nameFeatures.push(lnLabel);
     }
 
     function highlightSegment(
@@ -2618,36 +2455,14 @@ TODO:<br>
                     const p0 = objGeo[revPoint - 1];
                     const p1 = objGeo[fwdPoint];
                     const newPoint = [(p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2];
-                    //                let newPoint = new OpenLayers.getOLGeometry().Point((p0.x + p1.x) / 2, (p0.y + p1.y) / 2);
-                    // let newPoint = new OpenLayers.Geometry.Point((p0.x + p1.x) / 2, (p0.y + p1.y) / 2);
-                    // var newPoint = {
-                    //     id: "pointNode_" + (p0[0] + p1[0]) / 2 + " " + (p0[1] + p1[1]) / 2,
-                    //     geometry: {
-                    //         coordinates: [(p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2],
-                    //         type: "Point",
-                    //     },
-                    //     type: "Feature",
-                    //     properties: { styleName: "styleNode", layerName: LTHighlightLayer.name },
-                    // };
                     applyName(newPoint, fwdLnsCount, revLnsCount);
                 }
             }
         } else {
             const p0 = objGeo[0];
             const p1 = objGeo[1];
-            //        let point1 = new OpenLayers.getOLGeometry().Point((p0.x + p1.x) / 2, (p0.y + p1.y) / 2);
-            // let point1 = new OpenLayers.Geometry.Point((p0.x + p1.x) / 2, (p0.y + p1.y) / 2);
             const p1C = [(p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2];
             const pVector = [p1C];
-            // var point1 = {
-            //     id: "pointNode_" + (p0[0] + p1[0]) / 2 + " " + (p0[1] + p1[1]) / 2,
-            //     geometry: {
-            //         coordinates: p1C,
-            //         type: "Point",
-            //     },
-            //     type: "Feature",
-            //     properties: { styleName: "vectorStyle", layerName: LTHighlightLayer.name },
-            // };
             if (direction === Direction.FORWARD) {
                 const p2C = [objGeo[1][0], objGeo[1][1]];
                 pVector.push(p2C);
@@ -2730,8 +2545,6 @@ TODO:<br>
         }
 
         function createVector(geoCom: GeoJSON.Feature, lineColor: string, style: number) {
-            // let newVector = new OpenLayers.Feature.Vector(geoCom, {}, {});
-            // LTHighlightLayer.addFeatures([newVector]);
             const stroke: string = lineColor;
             let strokeOpacity: number = 1;
             let strokeWidth: number = 15;
@@ -2766,17 +2579,13 @@ TODO:<br>
                 strokeDashstyle: strokeDashArray.join(" "),
             };
 
-            sdk.Map.addFeatureToLayer({ feature: geoCom, layerName: LTHighlightLayer.name });
+            activeScanCache?.highlightFeatures.push(structuredClone(geoCom));
         }
-
-        // LTHighlightLayer.setZIndex(2880);
     }
 
     function highlightNode(objGeo: Position | undefined, color: string, overSized = false) {
-        // const geo = objGeo.clone();
-        // const highlight = new OpenLayers.Feature.Vector(geo, {});
         if (!objGeo) return;
-        const newString = {
+        const newString: GeoJSON.Feature = {
             id: `Node_${objGeo.toString()}`,
             geometry: {
                 type: "Point",
@@ -2792,170 +2601,161 @@ TODO:<br>
                 },
             },
         };
-        // let nodeStyle = {
-        //     fillColor: color,
-        //     pointRadius: overSized ? 18 : 10,
-        //     fillOpacity: 0.9,
-        //     strokeWidth: 0,
-        // };
-        // Object.assign(styleRules.nodeHighlightStyle.style, nodeStyle);
-        // LTHighlightLayer.addFeatures([highlight]);
-        sdk.Map.addFeatureToLayer({ feature: newString, layerName: LTHighlightLayer.name });
-        // const node = document.getElementById(geo.id);
-
-        // if (node) {
-        //     node.setAttribute("fill", color);
-        //     node.setAttribute("r", overSized ? "18" : "10");
-        //     node.setAttribute("fill-opacity", "0.9");
-        //     node.setAttribute("stroke-width", "0");
-        // }
+        activeScanCache?.highlightFeatures.push(newString);
     }
 
-    const lt_scanArea_timer = {
-        timeoutID: -1,
-        start: function () {
-            this.cancel();
-            this.timeoutID = window.setTimeout(() => {
-                this.calculate();
-            }, 500);
-        },
-
-        calculate: function () {
-            scanArea_real();
-            this.timeoutID = -1;
-        },
-
-        cancel: function () {
-            if (typeof this.timeoutID === "number") {
-                window.clearTimeout(this.timeoutID);
-                this.timeoutID = -1;
-                lt_scanArea_recursive = 0;
-            }
-        },
-    };
-
-    function scanArea() {
-        // Use a delay timer to ensure the DOM is settled
-        lt_scanArea_recursive = 3;
-        scanArea_real();
+    function scheduleScanArea(delayMs = 80) {
+        if (scanDebounceTimer !== null) {
+            window.clearTimeout(scanDebounceTimer);
+        }
+        scanDebounceTimer = window.setTimeout(() => {
+            scanDebounceTimer = null;
+            void scanArea();
+        }, delayMs);
     }
 
-    function scanArea_real() {
+    async function scanArea() {
+        if (scanDebounceTimer !== null) {
+            window.clearTimeout(scanDebounceTimer);
+            scanDebounceTimer = null;
+        }
         const isEnabled = LtSettings.ScriptEnabled;
         const mapHighlights = LtSettings.HighlightsEnable;
         const heurChecks = LtSettings.LaneHeuristicsChecks;
-        // const zoomLevel = W.map.getZoom() != null ? W.map.getZoom() : 16;
-        const zoomLevel = sdk.Map.getZoomLevel();
         const highOverride = LtSettings.highlightOverride;
-        const layerCheck =
-            W.layerSwitcherController.getTogglerState("ITEM_ROAD") ||
-            W.layerSwitcherController.getTogglerState("ITEM_ROAD_V2"); //jm6087
+        const [zoomLevel, layerCheck, scanGeneration] = await Promise.all([
+            sdk.Map.getZoomLevel(),
+            sdk.Map.isLayerVisible({ layerName: "roads" }),
+            removeHighlights(),
+        ]);
 
-        removeHighlights();
-
-        // console.log(zoomLevel);
-        if (zoomLevel < MIN_DISPLAY_LEVEL) {
+        if (scanGeneration !== highlightScanGeneration || zoomLevel < MIN_DISPLAY_LEVEL) {
             return;
         }
-        // If segment layer is checked (true) or (segment layer is not checked (false) and highlight override is set to show only when segment layer on - not checked (false)
+        // If segment layer is checked (true) or (segment layer is not checked (false) and highlight override is not checked)
         if (layerCheck || (!layerCheck && !highOverride)) {
-            //jm6087
             if (isEnabled && (mapHighlights || heurChecks)) {
-                scanSegments(sdk.DataModel.Segments.getAll(), false);
+                const allSegments = await sdk.DataModel.Segments.getAll();
+                if (scanGeneration !== highlightScanGeneration) {
+                    return;
+                }
+                await scanSegments(allSegments, false, scanGeneration, zoomLevel);
             }
 
             if (isEnabled && heurChecks) {
-                // const selFeat = W.selectionManager.getSelectedWMEFeatures();
-                const selectedFeat = sdk.Editing.getSelection();
-                if (selectedFeat?.objectType === "segment") scanHeuristicsCandidates(selectedFeat);
+                const selectedFeat = await sdk.Editing.getSelection();
+                if (scanGeneration !== highlightScanGeneration) {
+                    return;
+                }
+                if (selectedFeat?.objectType === "segment" && selectedFeat.ids.length >= 2) {
+                    await scanHeuristicsCandidates(selectedFeat, scanGeneration, zoomLevel);
+                }
             }
-        } //jm6087
+        }
     }
 
     // Given two features, checks if they are segments, and their path qualifies for heuristics; then highlight
-    function scanHeuristicsCandidates(selection: Selection) {
-        const segs: Segment[] = [];
-        let count: number = 0;
-        for (let idx = 0; selection && idx < selection.ids.length; ++idx) {
-            if (typeof selection.ids[idx] === "string") {
-                lt_log(`Segment ID: ${selection.ids[idx]} reported as Segment ID incorrectly`, VERBOSITY.DEBUG);
-            }
-            const seg: Segment | null = sdk.DataModel.Segments.getById({ segmentId: selection.ids[idx] });
-            if (!seg) continue;
-            count = segs.push(seg);
+    async function scanHeuristicsCandidates(
+        selection: Selection,
+        scanGeneration: number = highlightScanGeneration,
+        zoomLevel?: number
+    ) {
+        const ids = selection?.ids ?? [];
+        const fetched = await Promise.all(
+            ids.map((id) => {
+                if (typeof id === "string") {
+                    lt_log(`Segment ID: ${id} reported as Segment ID incorrectly`, VERBOSITY.DEBUG);
+                }
+                return getSegment(id);
+            })
+        );
+        if (scanGeneration !== highlightScanGeneration) {
+            return 0;
         }
-        // _.each(features, (f) => {
-        //     if (f && f._wmeObject && f._wmeObject.type === "segment") {
-        //         count = segs.push(f._wmeObject);
-        //     }
-        // });
+        const segs = fetched.filter((seg): seg is Segment => seg !== null);
 
-        scanSegments(segs, true);
-        return count;
+        await scanSegments(segs, true, scanGeneration, zoomLevel);
+        return segs.length;
     }
 
     // Check all given segments for heuristics qualification
-    function scanSegments(segments: Segment[], selectedSegsOverride: boolean = false) {
-        const scanGeneration = highlightScanGeneration;
+    async function scanSegments(
+        segments: Segment[],
+        selectedSegsOverride: boolean = false,
+        scanGeneration: number = highlightScanGeneration,
+        existingZoomLevel?: number
+    ) {
         const heurChecks: boolean = LtSettings.LaneHeuristicsChecks ?? false;
         const heurScan_PosHighlight: boolean = heurChecks && (LtSettings.LaneHeurPosHighlight ?? false);
         const heurScan_NegHighlight: boolean = heurChecks && (LtSettings.LaneHeurNegHighlight ?? false);
         const mapHighlights: boolean = LtSettings.HighlightsEnable ?? false;
         const applyLioHighlight: boolean = mapHighlights && (LtSettings.LIOEnable ?? false);
         const applyLabels: boolean = mapHighlights && (LtSettings.LabelsEnable ?? false);
-        const zoomLevel = sdk.Map.getZoomLevel();
-        // const turnGraph = W.model.getTurnGraph();
+        const [zoomLevel, mapExtent] = await Promise.all([
+            existingZoomLevel !== undefined ? Promise.resolve(existingZoomLevel) : sdk.Map.getZoomLevel(),
+            sdk.Map.getMapExtent(),
+        ]);
+        if (scanGeneration !== highlightScanGeneration) {
+            return;
+        }
 
-        // console.log(zoomLevel);
-
-        _.each(segments, (s) => {
-            if (onScreen(s, zoomLevel)) {
-                // const sAtts = s.getAttributes();
-                const tryRedo = false;
-                const segLength = s.length; //lt_segment_length(s);
-                // FORWARD
-                tryRedo || scanSegment_Inner(s, Direction.FORWARD, segLength, tryRedo);
-
-                // If errors encountered, scan again. (Usually this is an issue with first loading of DOM after zoom or long pan)
-                if (tryRedo && lt_scanArea_recursive > 0) {
-                    lt_log("LT errors found, scanning again", VERBOSITY.TRACE);
-                    removeHighlights();
-                    lt_scanArea_recursive--;
-                    lt_scanArea_timer.start();
-                    return;
-                }
-
-                tryRedo || scanSegment_Inner(s, Direction.REVERSE, segLength, tryRedo);
-
-                // If errors encountered, scan again. (Usually this is an issue with first loading of DOM after zoom or long pan)
-                if (tryRedo && lt_scanArea_recursive > 0) {
-                    lt_log("LT errors found, scanning again", VERBOSITY.TRACE);
-                    removeHighlights();
-                    lt_scanArea_recursive--;
-                    lt_scanArea_timer.start();
+        const scanCache = createScanCache(segments);
+        activeScanCache = scanCache;
+        try {
+            const tasks: Promise<void>[] = [];
+            for (const s of segments) {
+                if (onScreen(s, zoomLevel, mapExtent)) {
+                    const segLength = s.length;
+                    tasks.push(
+                        scanSegment_Inner(s, Direction.FORWARD, segLength),
+                        scanSegment_Inner(s, Direction.REVERSE, segLength)
+                    );
                 }
             }
-        });
+            await Promise.all(tasks);
+            if (scanGeneration === highlightScanGeneration) {
+                const flushPromises: Promise<unknown>[] = [];
+                if (scanCache.highlightFeatures.length > 0) {
+                    flushPromises.push(
+                        sdk.Map.addFeaturesToLayer({
+                            features: scanCache.highlightFeatures,
+                            layerName: LTHighlightLayer.name,
+                        })
+                    );
+                }
+                if (scanCache.nameFeatures.length > 0) {
+                    flushPromises.push(
+                        sdk.Map.addFeaturesToLayer({
+                            features: scanCache.nameFeatures,
+                            layerName: LTNamesLayer.name,
+                        })
+                    );
+                }
+                await Promise.all(flushPromises);
+            }
+        } finally {
+            if (activeScanCache === scanCache) {
+                activeScanCache = null;
+            }
+        }
 
-        async function scanSegment_Inner(seg: Segment, direction: number, segLength: number, tryRedo: boolean) {
+        async function scanSegment_Inner(seg: Segment, direction: number, segLength: number) {
+            if (scanGeneration !== highlightScanGeneration) {
+                return;
+            }
             const fwdLaneCount: number = seg.fromNodeLanesCount;
             const revLaneCount: number = seg.toNodeLanesCount;
 
             if (fwdLaneCount + revLaneCount === 0) return;
 
-            let node: Node | null = await getNodeObj(seg.toNodeId);
-            let oppNode: Node | null = await getNodeObj(seg.fromNodeId).catch((err) => {
-                lt_log(`Error getting opposite node object for segment ${seg.id}: ${err}`, VERBOSITY.INFO);
-                return null;
-            }).then((n: Node | null) => n);
-            let laneCount: number | null | undefined = fwdLaneCount;
-            let oppLaneCount: number | null | undefined = revLaneCount;
-
-            if (direction !== Direction.FORWARD) {
-                node = await getNodeObj(seg.fromNodeId);
-                oppNode = await getNodeObj(seg.toNodeId);
-                laneCount = revLaneCount;
-                oppLaneCount = fwdLaneCount;
+            const isFwd = direction === Direction.FORWARD;
+            const laneCount: number | null | undefined = isFwd ? fwdLaneCount : revLaneCount;
+            const [node, oppNode] = await Promise.all([
+                getNode(isFwd ? seg.toNodeId : seg.fromNodeId),
+                getNode(isFwd ? seg.fromNodeId : seg.toNodeId),
+            ]);
+            if (scanGeneration !== highlightScanGeneration) {
+                return;
             }
 
             let tlns = false;
@@ -2972,23 +2772,28 @@ TODO:<br>
             };
 
             // CHECK LANES & HEURISTICS
-            if (node !== null && onScreen(node, zoomLevel)) {
+            if (node !== null && onScreen(node, zoomLevel, mapExtent)) {
                 const nodeSegs = node.connectedSegmentIds;
 
                 if (laneCount && laneCount > 0) {
-                    const config: LaneConfiguration = await checkLanesConfiguration(seg, node, nodeSegs, laneCount);
+                    const config: LaneConfiguration = await checkLanesConfiguration(seg, node, nodeSegs, laneCount, zoomLevel, mapExtent);
+                    if (scanGeneration !== highlightScanGeneration) {
+                        return;
+                    }
                     tlns = config.tlns;
                     tio = config.tio;
                     lio = config.lio;
                     badLn = config.badLn;
                     csMode = config.csMode;
-                    tryRedo = badLn || tryRedo;
                 }
 
                 // 1/1/21: Only check for heuristics on segments <50m. IMPORTANT because now we're checking segments regardless of lanes
                 if (heurChecks && segLength <= MAX_LEN_HEUR) {
                     // Check Heuristics regardless of heurChecks, because we want to report Errors even if Heur highlights are off
                     heurCand = await isHeuristicsCandidate(seg, node, nodeSegs, oppNode, laneCount, segLength, entrySegRef);
+                    if (scanGeneration !== highlightScanGeneration) {
+                        return;
+                    }
                     if (heurCand === HeuristicsCandidate.ERROR) {
                         // fwdHeurCand = HeuristicsCandidate.NONE;
                         badLn = true;
@@ -2999,10 +2804,6 @@ TODO:<br>
                         entrySeg = { ...entrySegRef };
                     }
                 }
-            }
-
-            if (scanGeneration !== highlightScanGeneration) {
-                return tryRedo;
             }
 
             // HIGHLIGHTS
@@ -3034,11 +2835,9 @@ TODO:<br>
                 if (mapHighlights && LtSettings.NodesEnable) {
                     if (tlns) {
                         highlightNode(node?.geometry.coordinates, LtSettings.NodeColor);
-                        //                    highlightNode(node.geometry, `${LtSettings.NodeColor}`);
                     }
                     if (tio) {
                         highlightNode(node?.geometry.coordinates, LtSettings.TIOColor);
-                        //                    highlightNode(node.geometry, `${LtSettings.TIOColor}`);
                     }
                 }
             } else {
@@ -3061,9 +2860,9 @@ TODO:<br>
                             heurCand,
                             true
                         );
-                        const eSeg = await getSegObj(entrySeg.seg);
+                        const eSeg = await getSegment(entrySeg.seg);
                         if (scanGeneration !== highlightScanGeneration) {
-                            return tryRedo;
+                            return;
                         }
                         if (eSeg) {
                             highlightSegment(
@@ -3085,7 +2884,6 @@ TODO:<br>
                     }
                 }
             }
-            return tryRedo;
         }
     }
 
@@ -3093,7 +2891,9 @@ TODO:<br>
         s: Segment,
         node: Node | null | undefined,
         segs: number[],
-        numLanes: number | null | undefined
+        numLanes: number | null | undefined,
+        zoomLevel?: number,
+        mapExtent: number[] | null = null
     ): Promise<LaneConfiguration> {
         const laneConfig: LaneConfiguration = {
             tlns: false,
@@ -3103,17 +2903,27 @@ TODO:<br>
             csMode: 0,
             csStreet: null,
         };
+        const neighborSegs = await Promise.all(
+            segs
+                .filter((id) => id !== s.id)
+                .map(async (id) => ({ id, seg: await getSegment(id) }))
+        );
+        if (neighborSegs.some(({ seg }) => seg === null)) {
+            return laneConfig;
+        }
         const turnLanes: number[] = [];
         // const turnGraph = W.model.getTurnGraph();
         // const pturns = turnGraph.getAllPathTurns();
-        const fromTurns = await sdk.DataModel.Turns.getTurnsFromSegment({ segmentId: s.id });
-        const toTurns = await sdk.DataModel.Turns.getTurnsToSegment({ segmentId: s.id });
+        const [fromTurns, toTurns, turnsThrough] = await Promise.all([
+            getTurnsFromSegment(s.id),
+            getTurnsToSegment(s.id),
+            getTurnsThroughNode(node?.id),
+        ]);
         const pturns: Turn[] = fromTurns.filter((t: Turn) => t.isPathTurn);
         pturns.push(...toTurns.filter((t) => t.isPathTurn));
 
         const jpturns: Turn[] = fromTurns.filter((t: Turn) => t.isJunctionBoxTurn);
         jpturns.push(...toTurns.filter((t: Turn) => t.isJunctionBoxTurn));
-        const zoomLevel = await sdk.Map.getZoomLevel();
 
         function addTurns(fromLns: number | undefined, toLns: number | undefined) {
             if (toLns === undefined || fromLns === undefined) return;
@@ -3130,13 +2940,9 @@ TODO:<br>
             }
         }
 
-        for (let i = 0; i < segs.length; i++) {
-            if (segs[i] === s.id) continue;
-            const seg2 = await getSegObj(segs[i]);
-            const turnsThrough: Turn[] = !node ? [] : await sdk.DataModel.Turns.getTurnsThroughNode({ nodeId: node?.id });
-            for (let idx = 0; idx < turnsThrough.length; ++idx) {
-                const t: Turn = turnsThrough[idx];
-                if (t.isUTurn || (t.fromSegmentId !== s.id && t.toSegmentId !== segs[i])) continue;
+        for (const { id: seg2Id, seg: seg2 } of neighborSegs) {
+            for (const t of turnsThrough) {
+                if (t.isUTurn || (t.fromSegmentId !== s.id && t.toSegmentId !== seg2Id)) continue;
                 // const turnData = turnGraph.getTurnThroughNode(node, s, seg2).getTurnData();
                 if (t.isAllowed) {
                     // Check for turn instruction override
@@ -3153,17 +2959,11 @@ TODO:<br>
                         // Check for Continue Straight override
                         // 1 is for view only, 2 is for view and hear
                         const primaryStreetId: number | null | undefined = seg2?.primaryStreetId;
-                        if (primaryStreetId && primaryStreetId !== null && s.primaryStreetId === primaryStreetId) {
+                        if (primaryStreetId && s.primaryStreetId === primaryStreetId) {
                             if (t.lanes.guidanceMode === "display") {
                                 laneConfig.csMode = 1;
-                                laneConfig.csStreet = sdk.DataModel.Streets.getById({
-                                    streetId: primaryStreetId,
-                                })?.name;
                             } else if (t.lanes.guidanceMode === "display-and-voice") {
                                 laneConfig.csMode = 2;
-                                laneConfig.csStreet = sdk.DataModel.Streets.getById({
-                                    streetId: primaryStreetId,
-                                })?.name;
                             }
                         }
 
@@ -3173,6 +2973,9 @@ TODO:<br>
                     }
                 }
             }
+        }
+        if (laneConfig.csMode > 0) {
+            laneConfig.csStreet = await getStreetName(s.primaryStreetId);
         }
         // check paths
         for (let i = 0; i < pturns.length; i++) {
@@ -3198,7 +3001,7 @@ TODO:<br>
                 laneConfig.badLn = true;
             }
         }
-        if (numLanes && turnLanes.length < numLanes && onScreen(node, zoomLevel)) {
+        if (zoomLevel !== undefined && numLanes && turnLanes.length < numLanes && onScreen(node, zoomLevel, mapExtent)) {
             laneConfig.badLn = true;
         }
         return laneConfig;
@@ -3272,7 +3075,6 @@ TODO:<br>
                     // Clear All Lanes Except the Right most for right turn
                     if (turnSection.getElementsByClassName(right).length > 0) {
                         for (let j = 0; j < laneCheckboxes.length - 1; ++j) {
-                            waitForElementLoaded("input[type='checkbox']", laneCheckboxes[j].shadowRoot);
                             if ((laneCheckboxes[j] as HTMLInputElement).checked)
                                 (laneCheckboxes[j] as HTMLInputElement).click();
                         }
@@ -3282,7 +3084,6 @@ TODO:<br>
                     // Clear all Lanes except left most for left turn
                     if (turnSection.getElementsByClassName(left).length > 0) {
                         for (let j = 1; j < laneCheckboxes.length; ++j) {
-                            waitForElementLoaded("input[type='checkbox']", laneCheckboxes[j].shadowRoot);
                             if ((laneCheckboxes[j] as HTMLInputElement).checked)
                                 (laneCheckboxes[j] as HTMLInputElement).click();
                         }
@@ -3291,7 +3092,6 @@ TODO:<br>
                 if (turnSection.getElementsByClassName("angle-0").length > 0) {
                     // Set all lanes for straight turns
                     for (let j = 0; j < laneCheckboxes.length; j++) {
-                        waitForElementLoaded("input[type='checkbox']", laneCheckboxes[j].shadowRoot);
                         if ((laneCheckboxes[j] as HTMLInputElement).checked === false) {
                             if (j === 0 && (LtSettings.ClickSaveStraight || setLeft === false)) {
                                 (laneCheckboxes[j] as HTMLInputElement).click();
@@ -3312,39 +3112,25 @@ TODO:<br>
 
     function waitForElementLoaded(selector: string, root: ShadowRoot | null | undefined = undefined) {
         return new Promise((resolve) => {
-            if (!root) {
-                if (document.querySelector(selector)) {
-                    return resolve(document.querySelector(selector));
-                }
-
-                const observer = new MutationObserver((mutations) => {
-                    if (document.querySelector(selector)) {
-                        observer.disconnect();
-                        resolve(document.querySelector(selector));
-                    }
-                });
-
-                observer.observe(document.body, {
-                    childList: true,
-                    subtree: true,
-                });
-            } else {
-                if (root.querySelector(selector)) {
-                    return resolve(root.querySelector(selector));
-                }
-
-                const observer = new MutationObserver((mutations) => {
-                    if (root.querySelector(selector)) {
-                        observer.disconnect();
-                        resolve(root.querySelector(selector));
-                    }
-                });
-
-                observer.observe(root, {
-                    childList: true,
-                    subtree: true,
-                });
+            const target = root || document.getElementById("edit-panel") || document.body;
+            const existing = target.querySelector(selector);
+            if (existing) {
+                resolve(existing);
+                return;
             }
+            const observer = new MutationObserver(() => {
+                const found = target.querySelector(selector);
+                if (found) {
+                    observer.disconnect();
+                    activeEditPanelObservers.delete(observer);
+                    resolve(found);
+                }
+            });
+            activeEditPanelObservers.add(observer);
+            observer.observe(target, {
+                childList: true,
+                subtree: true,
+            });
         });
     }
 
@@ -3366,10 +3152,16 @@ TODO:<br>
         }
     }
     function initLaneGuidanceClickSaver() {
-        const laneObserver = new MutationObserver((mutations) => {
-            const selection = sdk.Editing.getSelection();
-            if (selection?.objectType === "segment" && LtSettings.ScriptEnabled) {
-                const laneCountElement = document.getElementsByName("laneCount");
+        const laneObserver = new MutationObserver(async () => {
+            if (!LtSettings.ScriptEnabled) {
+                return;
+            }
+            const laneCountElement = document.getElementsByName("laneCount");
+            if (laneCountElement.length === 0) {
+                return;
+            }
+            const selection = await sdk.Editing.getSelection();
+            if (selection?.objectType === "segment") {
                 for (let idx = 0; idx < laneCountElement.length; idx++) {
                     laneCountElement[idx].addEventListener("keyup", processLaneNumberChange, false);
                     laneCountElement[idx].addEventListener("change", processLaneNumberChange, false);
@@ -3377,14 +3169,13 @@ TODO:<br>
             }
         });
 
-        const observationNode = document.getElementById("edit-panel")?.getRootNode();
+        const observationNode = document.getElementById("edit-panel");
         if (observationNode) {
             laneObserver.observe(observationNode, {
                 childList: true,
                 subtree: true,
             });
         }
-        // console.log('LaneTools: Click Saver Module loaded');
     }
 
     async function isHeuristicsCandidate(
@@ -3443,7 +3234,7 @@ TODO:<br>
         let out1TargetAngle = -90.0; // For right-hand side of the road countries  (right-turn)
         let out2TargetAngle = 90.0; // (left-turn)
 
-        const segAddress = await sdk.DataModel.Segments.getAddress({ segmentId: segCandidate.id });
+        const segAddress = await getSegmentAddress(segCandidate);
         if (segAddress.street === null) {
             lt_log(
                 `Unable to process Heuristics on Segment: ${segCandidate.id} as it has no Primary Street Set`,
@@ -3469,9 +3260,12 @@ TODO:<br>
             if (nodeEntrySegIds[ii] === segId) {
                 continue;
             } // ignore same segment as our original
-            const is: Segment | null = await getSegObj(nodeEntrySegIds[ii]);
+            const is: Segment | null = await getSegment(nodeEntrySegIds[ii]);
+            if (is === null) {
+                continue;
+            }
             // Check turn from this seg to candidate seg
-            if (is !== null && !(await lt_is_turn_allowed(is, curNodeEntry, segCandidate))) {
+            if (!(await lt_is_turn_allowed(is, curNodeEntry, segCandidate))) {
                 continue;
             }
 
@@ -3494,7 +3288,7 @@ TODO:<br>
             // const turnsThrough = sdk.DataModel.Turns.getTurnsThroughNode({ nodeId: curNodeEntry.id });
             // let turnData = turnsThrough[tidx];
             async function getMatchingTurn(node: Node, from: Segment | null, to: Segment): Promise<Turn | null> {
-                const turns = await sdk.DataModel.Turns.getTurnsThroughNode({ nodeId: node.id });
+                const turns = await getTurnsThroughNode(node.id);
                 if (from !== null) {
                     for (let idx = 0; idx < turns.length; ++idx) {
                         if (turns[idx].fromSegmentId === from.id && turns[idx].toSegmentId === to.id) return turns[idx];
@@ -3560,7 +3354,7 @@ TODO:<br>
             if (nodeExitSegIds[ii] === segId) {
                 continue;
             } // ignore same segment as our original
-            const os: Segment | null = await getSegObj(nodeExitSegIds[ii]).then((seg) => {
+            const os: Segment | null = await getSegment(nodeExitSegIds[ii]).then((seg) => {
                 if (seg === null) {
                     lt_log(`Unable to get outseg2 ${nodeExitSegIds[ii]} for heuristics`, VERBOSITY.INFO);
                 }
@@ -3626,7 +3420,10 @@ TODO:<br>
                 // ignore same segment as our original
                 continue;
             }
-            const ai1: Segment | null = await getSegObj(nodeEntrySegIds[ii]);
+            const ai1: Segment | null = await getSegment(nodeEntrySegIds[ii]);
+            if (ai1 === null) {
+                continue;
+            }
             let thisTimeFail = 0;
 
             // Ensure the segment is one-way TOWARD the node (incoming direction)
@@ -3811,8 +3608,10 @@ TODO:<br>
             return a;
         }
 
-        function lt_turn_angle_seg_to_seg(inSeg: Segment, connectorNode: Node, outSeg: Segment | null): number | null {
-            if (outSeg === null) return null;
+        function lt_turn_angle_seg_to_seg(inSeg: Segment | null, connectorNode: Node | null, outSeg: Segment | null): number | null {
+            if (!inSeg || !connectorNode || !outSeg) {
+                return null;
+            }
             let inPoint: Position | undefined;
             let outPoint;
             if (inSeg.fromNodeId === connectorNode.id) {
@@ -3833,7 +3632,7 @@ TODO:<br>
         }
 
         async function lt_is_turn_allowed(s_from: Segment, via_node: Node, s_to: Segment | null) {
-            const turnsThrough: Turn[] = await sdk.DataModel.Turns.getTurnsThroughNode({ nodeId: via_node.id });
+            const turnsThrough: Turn[] = await getTurnsThroughNode(via_node.id);
             interface TurnPermissions {
                 allowedBySegDirections: boolean;
                 allowed: boolean;
@@ -3904,183 +3703,6 @@ TODO:<br>
         // ##NO_FF_END##
     }
 
-    function copyLaneInfo(side: string) {
-        _turnInfo = [];
-        const selFeatures = sdk.Editing.getSelection();
-        const seg = selFeatures[0]._wmeObject;
-        const segAtt = seg.getFeatureAttributes();
-        const segGeo = seg.geometry.components;
-        const nodeID = side === "A" ? segAtt.fromNodeID : segAtt.toNodeID;
-        laneCount = side === "A" ? segAtt.revLaneCount : segAtt.fwdLaneCount;
-
-        console.log(laneCount);
-
-        const node = getNodeObj(nodeID);
-        const conSegs = node.getSegmentIds();
-        // const turnGraph = W.model.getTurnGraph();
-        let geoPoint1;
-        if (side === "A") {
-            geoPoint1 = segGeo[1];
-        } else {
-            geoPoint1 = segGeo[segGeo.length - 2];
-        }
-
-        let ja_dx = geoPoint1.x - node.geometry.x;
-        let ja_dy = geoPoint1.y - node.geometry.y;
-        let angleRad = Math.atan2(ja_dy, ja_dx);
-        const angleDeg = ((angleRad * 180) / Math.PI) % 360;
-
-        for (let i = 0; i < conSegs.length; i++) {
-            const seg2: Segment | null = getSegObj(conSegs[i]);
-            const seg2Att = seg2?.getFeatureAttributes();
-            const seg2Geo = seg2?.geometry.components;
-            let geoPoint2;
-            let seg2Dir;
-            const turnInfo = turnGraph.getTurnThroughNode(node, seg, seg2).getTurnData();
-
-            if (turnInfo.state === 1 && turnInfo.lanes) {
-                if (seg2Att.fromNodeID === nodeID) {
-                    seg2Dir = "A";
-                } else {
-                    seg2Dir = "B";
-                }
-                if (seg2Dir === "A") {
-                    geoPoint2 = seg2Geo[1];
-                } else {
-                    geoPoint2 = seg2Geo[seg2Geo.length - 2];
-                }
-
-                ja_dx = geoPoint2.x - node.geometry.x;
-                ja_dy = geoPoint2.y - node.geometry.y;
-                angleRad = Math.atan2(ja_dy, ja_dx);
-
-                let tempAngle = ((angleRad * 180) / Math.PI) % 360;
-                if (angleDeg < 0) tempAngle = angleDeg - tempAngle;
-
-                _turnData = {};
-
-                let laneData = turnInfo.getLaneData();
-                _turnData.id = seg2.attributes.id;
-                _turnData.order = tempAngle;
-                _turnData.lanes = laneData;
-                _turnInfo.push(_turnData);
-            }
-            _turnInfo.sort((a: { order: number }, b: { order: number }) => (a.order > b.order ? 1 : -1));
-        }
-
-        console.log(_turnInfo);
-    }
-
-    function pasteLaneInfo(side: string) {
-        const mAction = new MultiAction();
-        //    mAction.setModel(W.model);
-        const selFeatures = W.selectionManager.getSelectedWMEFeatures();
-        const seg = selFeatures[0]._wmeObject;
-        const segGeo = seg.geometry.components;
-        const segAtt = seg.getFeatureAttributes();
-        const nodeID = side === "A" ? segAtt.fromNodeID : segAtt.toNodeID;
-        // let sortA = _cpyDir == side ? 1 : -1;
-        // let sortB = _cpyDir == side ? -1 : 1;
-        let geoPoint1;
-
-        const node = getNodeObj(nodeID);
-        const conSegs = node.getSegmentIds();
-        // const turnGraph = W.model.getTurnGraph();
-        let pasteData = {};
-        const pasteInfo = [];
-
-        if (side === "A") {
-            geoPoint1 = segGeo[1];
-        } else {
-            geoPoint1 = segGeo[segGeo.length - 2];
-        }
-
-        let ja_dx = geoPoint1.x - node.geometry.x;
-        let ja_dy = geoPoint1.y - node.geometry.y;
-        let angleRad = Math.atan2(ja_dy, ja_dx);
-        const angleDeg = ((angleRad * 180) / Math.PI) % 360;
-
-        for (let i = 0; i < conSegs.length; i++) {
-            const seg2 = getSegObj(conSegs[i]);
-            const seg2Att = seg2.attributes;
-            const seg2Geo = seg2.geometry.components;
-            let geoPoint2 = {};
-            let seg2Dir;
-            const turnInfo = turnGraph.getTurnThroughNode(node, seg, seg2).getTurnData();
-
-            if (seg2Att.fromNodeID === nodeID) {
-                seg2Dir = "A";
-            } else {
-                seg2Dir = "B";
-            }
-            if (seg2Dir === "A") {
-                geoPoint2 = seg2Geo[1];
-            } else {
-                geoPoint2 = seg2Geo[seg2Geo.length - 2];
-            }
-
-            if (turnInfo.state === 1) {
-                pasteData = {};
-
-                ja_dx = geoPoint2.x - node.geometry.x;
-                ja_dy = geoPoint2.y - node.geometry.y;
-                angleRad = Math.atan2(ja_dy, ja_dx);
-
-                let tempAngle = ((angleRad * 180) / Math.PI) % 360;
-                if (angleDeg < 0) tempAngle = angleDeg - tempAngle;
-
-                pasteData.id = seg2Att.id;
-                pasteData.order = tempAngle;
-                pasteInfo.push(pasteData);
-            }
-            pasteInfo.sort((a, b) => (a.order > b.order ? 1 : -1));
-        }
-
-        console.log(pasteInfo);
-
-        if (_turnInfo.length === pasteInfo.length) {
-            if (side === "A") {
-                mAction.doSubAction(W.model, new UpdateObj(seg, { revLaneCount: laneCount }));
-            } else {
-                mAction.doSubAction(W.model, new UpdateObj(seg, { fwdLaneCount: laneCount }));
-            }
-
-            for (let k = 0; k < pasteInfo.length; k++) {
-                const pasteTurn = {};
-                // Copy turn data into temp object
-                for (let q = 0; q < _turnInfo.length; q++) {
-                    pasteTurn[q] = _turnInfo[q];
-                }
-                // If pasting in the opposite direction, reverse the lane associations
-                /* if (_cpyDir != side) {
-                for (let z=0;z < pasteTurn.length; z++) {
-                    pasteTurn[z].lanes.arrowAngle = pasteTurn[z].lanes.arrowAngle * -1;
-                }
-            } */
-
-                const toSeg = getSegObj(pasteInfo[k].id);
-
-                let turnStatus = turnGraph.getTurnThroughNode(node, seg, toSeg);
-                let turnData = turnStatus.getTurnData();
-
-                turnData = turnData.withLanes(pasteTurn[k].lanes);
-                turnStatus = turnStatus.withTurnData(turnData);
-
-                mAction.doSubAction(W.model, new SetTurn(turnGraph, turnStatus));
-            }
-
-            mAction._description = "Pasted some lane stuff";
-            W.model.actionManager.add(mAction);
-
-            lanesTabSetup.formatLanesTab(true);
-        } else {
-            WazeWrap.Alerts.warning(
-                GM_info.script.name,
-                "There are a different number of enabled turns on this segment/node"
-            );
-        }
-    }
-
     interface TurnDisplay {
         uturn: string | boolean;
         miniuturn: string | boolean;
@@ -4117,32 +3739,32 @@ TODO:<br>
         }
         return svgcount > 0 ? tempEle : false;
     }
-    function convertToBase64(svgs: {}) {
+    function convertToBase64(svgs: TurnDisplay[]) {
         const serial = new XMLSerializer();
-        _.each(svgs, (obj) => {
+        for (const obj of Object.values(svgs)) {
             try {
                 const svg = obj.svg[0];
                 const tmp = serial.serializeToString(svg);
-                obj.svg = `data:image/svg+xml;base64,${window.btoa(tmp)}`;
+                (obj as any).svg = `data:image/svg+xml;base64,${window.btoa(tmp)}`;
             } catch (e) {
                 // console.log(e);
             }
-        });
+        }
 
         return svgs;
     }
 
-    function getStartPoints(
+    async function getStartPoints(
         node: Node,
         featDis: FeatureDistance,
         numIcons: number,
         sign: number,
         isLeftDrive: boolean
-    ): Position {
+    ): Promise<{ point: Position; pixel: Pixel } | null> {
         const start: number = !featDis || !featDis.start ? 0 : featDis.start;
         const boxheight: number = !featDis || !featDis.boxheight ? 0 : featDis.boxheight;
         const boxincwidth: number = !featDis || !featDis.boxincwidth ? 0 : featDis.boxincwidth;
-        let nodePos = sdk.Map.getPixelFromLonLat({
+        const nodePos = await sdk.Map.getPixelFromLonLat({
             lonLat: { lon: node.geometry.coordinates[0], lat: node.geometry.coordinates[1] },
         });
         const leftDriveModifier = isLeftDrive ? -1 : 1;
@@ -4199,10 +3821,10 @@ TODO:<br>
                 nodePos.y -= start + boxheight;
                 break;
             default:
-                return [];
+                return null;
         }
-        const lonLatRes = sdk.Map.getLonLatFromPixel(nodePos);
-        return [lonLatRes.lon, lonLatRes.lat];
+        const lonLatRes = await sdk.Map.getLonLatFromPixel(nodePos);
+        return { point: [lonLatRes.lon, lonLatRes.lat], pixel: nodePos };
     }
 
     function getFeatDistance(): FeatureDistance {
@@ -4331,7 +3953,13 @@ TODO:<br>
         return label_distance;
     }
 
-    function drawIcons(seg: Segment | null, node: Node | null, imgs: any, isLeftDrive: boolean = false) {
+    async function drawIcons(
+        seg: Segment | null,
+        node: Node | null,
+        imgs: any,
+        isLeftDrive: boolean = false,
+        graphicsGeneration: number = laneGraphicsGeneration
+    ) {
         if (!seg || !node) return;
         const featDis: FeatureDistance = getFeatDistance();
         let deg = getAzimuthAngle(node.id, seg);
@@ -4401,27 +4029,47 @@ TODO:<br>
 
         // let boxRotate = deg * -1;
 
-        const startPoint: Position = getStartPoints(node, featDis, numIcons, operatorSign, isLeftDrive);
+        const startPos = await getStartPoints(node, featDis, numIcons, operatorSign, isLeftDrive);
+        if (graphicsGeneration !== laneGraphicsGeneration || !startPos) {
+            return;
+        }
 
-        // Box coords
-        // var boxPoint1 = new OpenLayers.Geometry.Point(startPoint.x, startPoint.y + featDis.boxheight);
-        // var boxPoint2 = new OpenLayers.Geometry.Point(
-        //     startPoint.x + featDis.boxincwidth * numIcons,
-        //     startPoint.y + featDis.boxheight
-        // );
-        // var boxPoint3 = new OpenLayers.Geometry.Point(startPoint.x + featDis.boxincwidth * numIcons, startPoint.y);
-        // var boxPoint4 = new OpenLayers.Geometry.Point(startPoint.x, startPoint.y);
-        const startPointCoords = sdk.Map.getPixelFromLonLat({ lonLat: { lon: startPoint[0], lat: startPoint[1] } });
-        let boxPoint1: Pixel = structuredClone(startPointCoords);
-        boxPoint1.y += !featDis ? 0 : featDis.boxheight;
-        const boxPoint1LonLat = sdk.Map.getLonLatFromPixel(boxPoint1);
-        let boxPoint2: Pixel = structuredClone(startPointCoords);
-        boxPoint2.x += !featDis ? 0 : featDis.boxincwidth * numIcons;
-        boxPoint2.y += !featDis ? 0 : featDis.boxheight;
-        const boxPoint2LonLat = sdk.Map.getLonLatFromPixel(boxPoint2);
-        let boxPoint3: Pixel = structuredClone(startPointCoords);
-        boxPoint3.x += !featDis ? 0 : featDis.boxincwidth * numIcons;
-        const boxPoint3LonLat = sdk.Map.getLonLatFromPixel(boxPoint3);
+        const { point: startPoint, pixel: startPointPixel } = startPos;
+        const imgList = Object.values(imgs) as any[];
+        const {
+            boxheight = 0,
+            boxincwidth = 0,
+            iconbordermargin = 0,
+            iconborderwidth = 0,
+            iconborderheight = 0,
+        } = featDis ?? {};
+        const offsetPixel = (dx: number, dy: number): Pixel => ({
+            x: startPointPixel.x + dx,
+            y: startPointPixel.y + dy,
+        });
+        const totalBoxWidth = boxincwidth * numIcons;
+
+        const [[boxPoint1LonLat, boxPoint2LonLat, boxPoint3LonLat], iconCornerSets] = await Promise.all([
+            Promise.all([
+                sdk.Map.getLonLatFromPixel(offsetPixel(0, boxheight)),
+                sdk.Map.getLonLatFromPixel(offsetPixel(totalBoxWidth, boxheight)),
+                sdk.Map.getLonLatFromPixel(offsetPixel(totalBoxWidth, 0)),
+            ]),
+            Promise.all(
+                imgList.map((_, num) => {
+                    const xOffset = boxincwidth * num;
+                    return Promise.all([
+                        sdk.Map.getLonLatFromPixel(offsetPixel(xOffset + iconbordermargin, iconborderheight)),
+                        sdk.Map.getLonLatFromPixel(offsetPixel(xOffset + iconborderwidth, iconborderheight)),
+                        sdk.Map.getLonLatFromPixel(offsetPixel(xOffset + iconborderwidth, iconbordermargin)),
+                        sdk.Map.getLonLatFromPixel(offsetPixel(xOffset + iconbordermargin, iconbordermargin)),
+                    ]);
+                })
+            ),
+        ]);
+        if (graphicsGeneration !== laneGraphicsGeneration) {
+            return;
+        }
 
         points.push(
             [boxPoint1LonLat.lon, boxPoint1LonLat.lat],
@@ -4431,18 +4079,6 @@ TODO:<br>
             [boxPoint1LonLat.lon, boxPoint1LonLat.lat]
         );
 
-        // Object.assign(styleRules.boxStyle.style, {
-        //     strokeColor: "#ffffff",
-        //     strokeOpacity: 1,
-        //     strokeWidth: 8,
-        //     fillColor: "#ffffff",
-        //     // rotate: boxRotate
-        // });
-
-        // let boxRing = new OpenLayers.Geometry.LinearRing(points);
-        // centerPoint = boxRing.getCentroid();
-        // boxRing.rotate(boxRotate, centerPoint);
-        // let boxVector = new OpenLayers.Feature.Vector(boxRing, null, boxStyle);
         let turfBoxRing = turf.polygon([points]);
         turfBoxRing = turf.transformRotate(turfBoxRing, -1 * boxRotate);
         const centerPoint = turf.centroid(turfBoxRing);
@@ -4451,64 +4087,12 @@ TODO:<br>
             { styleName: "boxStyle", layerName: LTLaneGraphics.name },
             { id: `polygon_${points.toString()}` }
         );
+        const iconFeatures: GeoJSON.Feature[] = [boxRing];
 
-        const startPointFeature = turf.point(
-            startPoint,
-            { styleName: "startPointStyle", layerName: LTLaneGraphics.name },
-            { id: `point_${startPoint.toString()}` }
-        );
+        for (let num = 0; num < imgList.length; num++) {
+            const img = imgList[num];
+            const [iconPoint1, iconPoint2, iconPoint3, iconPoint4] = iconCornerSets[num];
 
-        // LTLaneGraphics.addFeatures([boxVector]);
-        sdk.Map.addFeatureToLayer({ feature: boxRing, layerName: LTLaneGraphics.name });
-        // sdk.Map.addFeatureToLayer({ feature: startPointFeature, layerName: LTLaneGraphics.name });
-
-        let num = 0;
-        const startPointPixel = sdk.Map.getPixelFromLonLat({ lonLat: { lon: startPoint[0], lat: startPoint[1] } });
-        _.each(imgs, (img) => {
-            // Icon Background
-            // var iconPoint1 = new OpenLayers.Geometry.Point(
-            //     startPoint.x + featDis.boxincwidth * num + featDis.iconbordermargin,
-            //     startPoint.y + featDis.iconborderheight
-            // );
-            let iconPoint1Pixel = structuredClone(startPointPixel);
-            iconPoint1Pixel.x += !featDis
-                ? 0
-                : (!featDis.boxincwidth ? 0 : featDis.boxincwidth) * num +
-                (!featDis.iconbordermargin ? 0 : featDis.iconbordermargin);
-            iconPoint1Pixel.y += !featDis || !featDis.iconborderheight ? 0 : featDis.iconborderheight;
-            const iconPoint1 = sdk.Map.getLonLatFromPixel(iconPoint1Pixel);
-
-            // var iconPoint2 = new OpenLayers.Geometry.Point(
-            //     startPoint.x + featDis.boxincwidth * num + featDis.iconborderwidth,
-            //     startPoint.y + featDis.iconborderheight
-            // );
-            let iconPoint2Pixel = structuredClone(startPointPixel);
-            iconPoint2Pixel.x += !featDis
-                ? 0
-                : (!featDis.boxincwidth ? 0 : featDis.boxincwidth) * num +
-                (!featDis.iconborderwidth ? 0 : featDis.iconborderwidth);
-            iconPoint2Pixel.y += !featDis || !featDis.iconborderheight ? 0 : featDis.iconborderheight;
-            const iconPoint2 = sdk.Map.getLonLatFromPixel(iconPoint2Pixel);
-
-            let iconPoint3Pixel = structuredClone(startPointPixel);
-            iconPoint3Pixel.x += !featDis
-                ? 0
-                : (!featDis.boxincwidth ? 0 : featDis.boxincwidth) * num +
-                (!featDis.iconborderwidth ? 0 : featDis.iconborderwidth);
-            iconPoint3Pixel.y += !featDis || !featDis.iconbordermargin ? 0 : featDis.iconbordermargin;
-            const iconPoint3 = sdk.Map.getLonLatFromPixel(iconPoint3Pixel);
-
-            // var iconPoint4 = new OpenLayers.Geometry.Point(
-            //     startPoint.x + featDis.boxincwidth * num + featDis.iconbordermargin,
-            //     startPoint.y + featDis.iconbordermargin
-            // );
-            let iconPoint4Pixel = structuredClone(startPointPixel);
-            iconPoint4Pixel.x += !featDis
-                ? 0
-                : (!featDis.boxincwidth ? 0 : featDis.boxincwidth) * num +
-                (!featDis.iconbordermargin ? 0 : featDis.iconbordermargin);
-            iconPoint4Pixel.y += !featDis || !featDis.iconbordermargin ? 0 : featDis.iconbordermargin;
-            const iconPoint4 = sdk.Map.getLonLatFromPixel(iconPoint4Pixel);
             const iconPoints = [
                 [iconPoint1.lon, iconPoint1.lat],
                 [iconPoint2.lon, iconPoint2.lat],
@@ -4517,15 +4101,6 @@ TODO:<br>
                 [iconPoint1.lon, iconPoint1.lat],
             ];
 
-            // Object.assign(styleRules.iconBoxStyle.style, {
-            //     strokeColor: "#000000",
-            //     strokeOpacity: 1,
-            //     strokeWidth: 1,
-            //     fillColor: "#26bae8",
-            //     // rotate: boxRotate
-            // });
-
-            // let iconBoxRing = new OpenLayers.Geometry.LinearRing(iconPoints);
             let turfIconBoxRing = turf.polygon([iconPoints]);
             turfIconBoxRing = turf.transformRotate(turfIconBoxRing, -1 * boxRotate, { pivot: centerPoint.geometry });
             const iconBoxRing = turf.polygon(
@@ -4534,15 +4109,10 @@ TODO:<br>
                 { id: `polygon_${iconPoints.toString()}` }
             );
 
-            // iconBoxRing.rotate(boxRotate, centerPoint);
-            // let iconBoxVector = new OpenLayers.Feature.Vector(iconBoxRing, null, iconBoxStyle);
-
-            // LTLaneGraphics.addFeatures([iconBoxVector]);
-            sdk.Map.addFeatureToLayer({ feature: iconBoxRing, layerName: LTLaneGraphics.name });
+            iconFeatures.push(iconBoxRing);
 
             // Icon coords
             const arrowOrigin = turf.centroid(turfIconBoxRing);
-            // let iconStart = new OpenLayers.Geometry.Point(arrowOrigin.x, arrowOrigin.y);
             let ulabel = "";
             const usize: Coordinates = {
                 x: undefined,
@@ -4553,14 +4123,14 @@ TODO:<br>
                 y: undefined,
             };
             if (img.uturn === true) {
-                ulabel = `https://web-assets.waze.com/webapps/wme/${sdk.getWMEVersion()}-${env}/font/989fe58ac11ed7d3/u-turn-small.svg`;
+                ulabel = `https://web-assets.waze.com/webapps/wme/${wmeVersion}-${env}/font/989fe58ac11ed7d3/u-turn-small.svg`;
                 usize.x = 0.6;
                 usize.y = 0.6;
                 uoffset.x = -7;
                 uoffset.y = -12;
             }
             if (img.miniuturn === true) {
-                ulabel = `https://web-assets.waze.com/webapps/wme/${sdk.getWMEVersion()}-${env}/font/989fe58ac11ed7d3/u-turn-small.svg`;
+                ulabel = `https://web-assets.waze.com/webapps/wme/${wmeVersion}-${env}/font/989fe58ac11ed7d3/u-turn-small.svg`;
                 usize.x = 0.3;
                 usize.y = 0.25;
                 uoffset.x = -8;
@@ -4594,15 +4164,22 @@ TODO:<br>
                 { id: `point_${iconPoints.toString()}` }
             );
 
-            sdk.Map.addFeatureToLayer({ layerName: LTLaneGraphics.name, feature: iconStart });
-            num++;
-        });
-        // LTLaneGraphics.setZIndex(2890);
+            iconFeatures.push(iconStart);
+        }
+        if (graphicsGeneration === laneGraphicsGeneration && iconFeatures.length > 0) {
+            await sdk.Map.addFeaturesToLayer({ layerName: LTLaneGraphics.name, features: iconFeatures });
+        }
     }
 
-    function displayLaneGraphics() {
-        removeLaneGraphics();
-        const selection = sdk.Editing.getSelection();
+    async function displayLaneGraphics(existingSelection?: Selection | null) {
+        const graphicsGeneration = await removeLaneGraphics();
+        if (graphicsGeneration !== laneGraphicsGeneration) {
+            return;
+        }
+        const selection = existingSelection !== undefined ? existingSelection : await sdk.Editing.getSelection();
+        if (graphicsGeneration !== laneGraphicsGeneration) {
+            return;
+        }
 
         if (
             !LtSettings.ScriptEnabled ||
@@ -4610,86 +4187,58 @@ TODO:<br>
             selection == null ||
             selection?.objectType !== "segment" ||
             (selection.ids && selection.ids.length !== 1)
-        )
+        ) {
             return;
-
-        const seg: Segment | null = sdk.DataModel.Segments.getById({ segmentId: selection.ids[0] });
-        if (!seg) return;
-        const zoomLevel = sdk.Map.getZoomLevel();
-
-        if (
-            zoomLevel < 15 ||
-            (seg.roadType !== (LT_ROAD_TYPE.FREEWAY || LT_ROAD_TYPE.MAJOR_HIGHWAY || LT_ROAD_TYPE.MINOR_HIGHWAY) &&
-                zoomLevel < 16)
-        )
-            return;
-
-        let isLeftDrive = false;
-        if (seg.primaryStreetId) {
-            let primaryStreet = sdk.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
-            if (primaryStreet?.cityId) {
-                let city = sdk.DataModel.Cities.getById({ cityId: primaryStreet.cityId });
-                if (city?.countryId) {
-                    let country = sdk.DataModel.Countries.getById({ countryId: city.countryId });
-                    isLeftDrive = country?.isLeftHandTraffic || false;
-                }
-            }
         }
 
-        waitForElementLoaded(".lanes-tab > .lanes > div > .direction-lanes").then(() => {
-            const fwdEle =
-                seg?.fromNodeLanesCount && seg.fromNodeLanesCount > 0
-                    ? getIcons(
-                        $(".fwd-lanes")
-                            .find(".lane-arrow")
-                            .map(function () {
-                                return this;
-                            })
-                            .get()
-                    )
-                    : false;
-            const revEle =
-                seg?.toNodeLanesCount && seg.toNodeLanesCount > 0
-                    ? getIcons(
-                        $(".rev-lanes")
-                            .find(".lane-arrow")
-                            .map(function () {
-                                return this;
-                            })
-                            .get()
-                    )
-                    : false;
+        const [seg, zoomLevel] = await Promise.all([
+            getSegment(selection.ids[0]),
+            sdk.Map.getZoomLevel(),
+        ]);
+        if (graphicsGeneration !== laneGraphicsGeneration || !seg) {
+            return;
+        }
 
-            const fwdImgs = fwdEle !== false ? convertToBase64(fwdEle) : false;
-            const revImgs = revEle !== false ? convertToBase64(revEle) : false;
+        const isHighway =
+            seg.roadType === LT_ROAD_TYPE.FREEWAY ||
+            seg.roadType === LT_ROAD_TYPE.MAJOR_HIGHWAY ||
+            seg.roadType === LT_ROAD_TYPE.MINOR_HIGHWAY;
+        if (zoomLevel < (isHighway ? 15 : 16)) {
+            return;
+        }
 
-            if (fwdEle) {
-                if (fwdEle.length === 0) {
-                    // setTimeout(displayLaneGraphics, 200);
-                    return;
-                }
-                drawIcons(
-                    seg,
-                    !seg || !seg.toNodeId ? null : sdk.DataModel.Nodes.getById({ nodeId: seg?.toNodeId }),
-                    fwdImgs,
-                    isLeftDrive
-                );
+        const segAddress = await getSegmentAddress(seg);
+        const isLeftDrive = Boolean(segAddress?.country?.isLeftHandTraffic);
+        if (graphicsGeneration !== laneGraphicsGeneration) {
+            return;
+        }
+
+        await waitForElementLoaded(".lanes-tab > .lanes > div > .direction-lanes");
+        if (graphicsGeneration !== laneGraphicsGeneration) {
+            return;
+        }
+
+        async function drawDirectionIcons(dirSelector: string, laneCount: number | null | undefined, nodeId: number | null) {
+            if (!laneCount || laneCount <= 0) {
+                return;
             }
-            if (revEle) {
-                if (revEle.length === 0) {
-                    // setTimeout(displayLaneGraphics, 200);
-                    return;
-                }
-                drawIcons(
-                    seg,
-                    !seg || !seg.fromNodeId ? null : sdk.DataModel.Nodes.getById({ nodeId: seg?.fromNodeId }),
-                    revImgs,
-                    isLeftDrive
-                );
+            const ele = getIcons($(dirSelector).find(".lane-arrow").toArray());
+            if (!ele || ele.length === 0) {
+                return;
             }
-        });
-        // There are now 23 zoom levels where 22 is fully zoomed and currently 14 is where major road types load data and 16 loads the rest
+            const imgs = convertToBase64(ele);
+            const targetNode = await getNode(nodeId);
+            if (graphicsGeneration !== laneGraphicsGeneration) {
+                return;
+            }
+            await drawIcons(seg, targetNode, imgs, isLeftDrive, graphicsGeneration);
+        }
+
+        await Promise.all([
+            drawDirectionIcons(".fwd-lanes", seg.fromNodeLanesCount, seg.toNodeId),
+            drawDirectionIcons(".rev-lanes", seg.toNodeLanesCount, seg.fromNodeId),
+        ]);
     }
 
-    laneToolsBootstrap();
+    await initLaneTools();
 }
